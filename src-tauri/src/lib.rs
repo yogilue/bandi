@@ -1029,6 +1029,10 @@ async fn set_app_language(
     if let Some(tray) = app.tray_by_id("main-tray") {
       tray.set_tooltip(Some(tooltip)).map_err(|err| err.to_string())?;
     }
+    // 工作列與 Alt-Tab 顯示的視窗名稱：繁體介面用「疊號」，其餘維持原本的名稱。
+    if let Some(win) = app.get_window("main") {
+      let _ = win.set_title(if traditional { "疊號" } else { APP_TITLE });
+    }
   }
 
   #[cfg(mobile)]
