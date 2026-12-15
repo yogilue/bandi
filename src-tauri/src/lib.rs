@@ -1019,7 +1019,7 @@ async fn set_app_language(
     let (toggle, quit, tooltip) = if english {
       ("Show / Hide Window", "Quit 叠号", "叠号 · AI Account Manager")
     } else if traditional {
-      ("顯示 / 隱藏視窗", "結束疊號", "疊號 · AI 助手帳號切換器")
+      ("顯示 / 隱藏視窗", "結束班底", "班底 · AI 助手帳號切換器")
     } else {
       ("显示 / 隐藏窗口", "退出叠号", "叠号 · AI 助手账号切换器")
     };
@@ -1029,9 +1029,9 @@ async fn set_app_language(
     if let Some(tray) = app.tray_by_id("main-tray") {
       tray.set_tooltip(Some(tooltip)).map_err(|err| err.to_string())?;
     }
-    // 工作列與 Alt-Tab 顯示的視窗名稱：繁體介面用「疊號」，其餘維持原本的名稱。
+    // 工作列與 Alt-Tab 顯示的視窗名稱：繁體介面用這個版本的名稱「班底」，其餘維持上游的名稱。
     if let Some(win) = app.get_window("main") {
-      let _ = win.set_title(if traditional { "疊號" } else { APP_TITLE });
+      let _ = win.set_title(if traditional { "班底" } else { APP_TITLE });
     }
   }
 

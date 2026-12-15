@@ -9,7 +9,7 @@ export function isAppLanguage(value: unknown): value is AppLanguage {
 
 function appTitle(lang: AppLanguage): string {
   if (lang === "en") return "叠号 · AI Account Manager";
-  return lang === "zh-TW" ? "疊號" : "叠号";
+  return lang === "zh-TW" ? "班底" : "叠号";
 }
 
 const LANGUAGE_STORAGE_KEY = "maam_language";

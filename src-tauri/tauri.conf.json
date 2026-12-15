@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "叠号",
+  "productName": "班底",
   "version": "0.8.0",
   "identifier": "com.ldjx.accountmanager",
   "build": {
@@ -17,7 +17,7 @@
   },
   "bundle": {
     "active": true,
-    "shortDescription": "AI 助手账号切换器",
+    "shortDescription": "AI 助手帳號切換器",
     "targets": ["dmg", "nsis"],
     "macOS": {
       "minimumSystemVersion": "14.0"
@@ -26,7 +26,9 @@
       "nsis": {
         "installerIcon": "icons/icon.ico",
         "uninstallerIcon": "icons/icon.ico",
-        "template": "nsis/installer.nsi"
+        "template": "nsis/installer.nsi",
+        "installerHooks": "nsis/zh-tw-fork-hooks.nsh",
+        "languages": ["TradChinese", "English"]
       }
     },
     "android": {

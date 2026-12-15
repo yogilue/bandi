@@ -90,6 +90,8 @@ TW_PHRASE_OVERRIDES = {
     "工具欄": "工具列",
     "套餐": "方案",
     "登錄態": "登入狀態",
+    # the name of this edition: upstream's 叠号 is shown as 班底 in the Traditional Chinese interface
+    "疊號": "班底",
     # second round of Taiwan wording (terms OpenCC leaves in mainland form)
     "類型": "類型",            # 型別 is only used for programming data types
     "局域網": "區域網路",

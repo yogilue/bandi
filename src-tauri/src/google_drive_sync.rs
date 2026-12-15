@@ -704,14 +704,14 @@ mod imp {
   fn callback_page(lang: PageLang, ok: bool) -> String {
     let (app, heading, hint) = match (lang, ok) {
       (PageLang::Traditional, true) => (
-        "疊號",
+        "班底",
         "Google 授權已完成",
-        "請回到「疊號」繼續操作，這個頁面可以關閉了。",
+        "請回到「班底」繼續操作，這個頁面可以關閉了。",
       ),
       (PageLang::Traditional, false) => (
-        "疊號",
+        "班底",
         "Google 授權沒有完成",
-        "請回到「疊號」重新按一次「使用 Google 登入」。",
+        "請回到「班底」重新按一次「使用 Google 登入」。",
       ),
       (PageLang::English, true) => (
         "Diehao",
