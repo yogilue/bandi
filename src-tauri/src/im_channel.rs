@@ -886,7 +886,7 @@ pub fn resolve_im_group_mentions(
     let token_l = token.to_ascii_lowercase();
     if matches!(
       token_l.as_str(),
-      "全体" | "全体成员" | "所有人" | "all"
+      "全体" | "全体成员" | "所有人" | "全體" | "全體成員" | "all"
     ) {
       return (true, Vec::new());
     }

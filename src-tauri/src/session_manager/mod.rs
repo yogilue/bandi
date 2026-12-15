@@ -38,6 +38,51 @@ use url::Url;
 use uuid::Uuid;
 
 pub const APP_TITLE: &str = "叠号";
+
+/// zh-TW edition: when the interface language is Traditional Chinese, native-only text
+/// (system notifications) is shown in Traditional Chinese as well. Text that reaches the
+/// web UI is converted there instead (see `src/locales/zh-TW.ts`).
+static UI_TRADITIONAL: AtomicBool = AtomicBool::new(false);
+
+const ZH_TW_NATIVE_TEXT: &[(&str, &str)] = &[
+  ("需要授权或输入确认信息以继续", "需要授權或輸入確認資訊以繼續"),
+  ("（待确认）", "（待確認）"),
+  ("网页会话收到新回复", "網頁會話收到新回覆"),
+  ("收到新回复", "收到新回覆"),
+  ("[收到图片/附件回复]", "[收到圖片/附件回覆]"),
+  (
+    "登录态已失效，请在看板中重新登录或切换其他可用账号",
+    "登入狀態已失效，請在看板中重新登入或切換其他可用帳號",
+  ),
+  (
+    "当前账号额度已耗尽，建议在看板中一键切换到其他可用账号",
+    "當前帳號額度已耗盡，建議在看板中一鍵切換到其他可用帳號",
+  ),
+  ("Cookie 已过期，请及时刷新或重新登录", "Cookie 已過期，請及時重新整理或重新登入"),
+  ("Cookie 将在 24 小时内过期，建议提前续签", "Cookie 將在 24 小時內過期，建議提前續簽"),
+  (
+    "请至少开启「系统弹窗通知」或「提示音」中的一项",
+    "請至少開啟「系統彈窗通知」或「提示音」中的一項",
+  ),
+  ("叠号 · 通知测试", "疊號 · 通知測試"),
+  ("AI 回复通知已启用", "AI 回覆通知已啟用"),
+  (
+    "系统通知权限未授予，请在系统设置中允许「叠号」发送通知",
+    "系統通知權限未授予，請在系統設定中允許「疊號」傳送通知",
+  ),
+  ("发送测试通知失败", "傳送測試通知失敗"),
+  ("通知任务异常", "通知任務異常"),
+];
+
+/// Returns the Traditional Chinese form of a native-only message when zh-TW is active.
+fn zh_native_text(chinese: &str) -> &str {
+  if UI_TRADITIONAL.load(Ordering::Relaxed) {
+    if let Some((_, traditional)) = ZH_TW_NATIVE_TEXT.iter().find(|(simplified, _)| *simplified == chinese) {
+      return traditional;
+    }
+  }
+  chinese
+}
 const MAX_GROUP_MEMBERS: usize = 30;
 const BROWSER_LOGIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
@@ -1410,8 +1455,12 @@ impl SessionManager {
     self.ui_english.store(english, Ordering::Relaxed);
   }
 
+  pub fn set_ui_traditional(&self, traditional: bool) {
+    UI_TRADITIONAL.store(traditional, Ordering::Relaxed);
+  }
+
   fn notification_text<'a>(&self, chinese: &'a str, english: &'a str) -> &'a str {
-    if self.ui_english.load(Ordering::Relaxed) { english } else { chinese }
+    if self.ui_english.load(Ordering::Relaxed) { english } else { zh_native_text(chinese) }
   }
 
   fn format_notification_preview(content: &str, has_media: bool, english: bool) -> String {
@@ -1421,8 +1470,8 @@ impl SessionManager {
       return match (has_media, english) {
         (true, true) => "[Image or attachment received]",
         (false, true) => "New reply received",
-        (true, false) => "[收到图片/附件回复]",
-        (false, false) => "收到新回复",
+        (true, false) => zh_native_text("[收到图片/附件回复]"),
+        (false, false) => zh_native_text("收到新回复"),
       }.to_string();
     }
     let mut chars = trimmed.chars();

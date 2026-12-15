@@ -1003,17 +1003,22 @@ async fn set_app_language(
   if webview.label() != "manager" {
     return Err("Only the account manager can change the app language".to_string());
   }
-  let english = match language.as_str() {
-    "en" => true,
-    "zh-CN" => false,
+  let (english, traditional) = match language.as_str() {
+    "en" => (true, false),
+    "zh-CN" => (false, false),
+    "zh-TW" => (false, true),
     _ => return Err("Unsupported app language".to_string()),
   };
-  app.state::<Arc<SessionManager>>().set_ui_language(english);
+  let manager = app.state::<Arc<SessionManager>>();
+  manager.set_ui_language(english);
+  manager.set_ui_traditional(traditional);
 
   #[cfg(desktop)]
   {
     let (toggle, quit, tooltip) = if english {
       ("Show / Hide Window", "Quit 叠号", "叠号 · AI Account Manager")
+    } else if traditional {
+      ("顯示 / 隱藏視窗", "結束疊號", "疊號 · AI 助手帳號切換器")
     } else {
       ("显示 / 隐藏窗口", "退出叠号", "叠号 · AI 助手账号切换器")
     };

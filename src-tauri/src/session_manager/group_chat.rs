@@ -246,6 +246,8 @@ impl SessionManager {
       if after.starts_with("全体成员")
         || after.starts_with("全体")
         || after.starts_with("所有人")
+        || after.starts_with("全體成員")
+        || after.starts_with("全體")
       {
         return (true, Vec::new());
       }
@@ -314,7 +316,7 @@ impl SessionManager {
 
       let after = &content[cursor + 1..];
       let mut matched_len: Option<usize> = None;
-      for kw in ["全体成员", "所有人", "全体"] {
+      for kw in ["全体成员", "所有人", "全體成員", "全体", "全體"] {
         if after.starts_with(kw) {
           matched_len = Some(kw.len());
           break;

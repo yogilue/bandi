@@ -37,6 +37,11 @@
   -webkit-font-smoothing: antialiased;
 }
 
+/* Traditional Chinese UI: prefer the Traditional system fonts. */
+:root:lang(zh-TW) {
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang TC", "Microsoft JhengHei", sans-serif;
+}
+
 * {
   box-sizing: border-box;
   margin: 0;
