@@ -180,6 +180,8 @@ fn main() {
   println!("cargo:rerun-if-changed=src/extensions_local");
   println!("cargo:rerun-if-changed=src/extensions_local/mod.rs");
   println!("cargo:rerun-if-changed=src/extensions_local/commands.txt");
+  println!("cargo:rerun-if-env-changed=MAAM_UPDATE_REPO");
+  println!("cargo:rerun-if-env-changed=MAAM_FORK_REVISION");
 
   let mut attributes = tauri_build::Attributes::new()
     .app_manifest(tauri_build::AppManifest::new().commands(APP_COMMANDS));

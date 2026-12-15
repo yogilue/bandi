@@ -6,12 +6,118 @@ use tauri::AppHandle;
 use tauri::Emitter;
 use url::Url;
 
-const LATEST_MANIFEST_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases/latest/download/latest.json";
-const GITHUB_LATEST_API_URL: &str =
-  "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
-const RELEASES_PAGE_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases";
+fn normalize_repo_slug(raw: Option<&str>) -> Option<String> {
+  let trimmed = raw?.trim();
+  if trimmed.is_empty() {
+    return None;
+  }
+  let (owner, repo) = trimmed.split_once('/')?;
+  if repo.contains('/') {
+    return None;
+  }
+  if owner.is_empty() || owner.len() > 39 {
+    return None;
+  }
+  if owner.starts_with('-') {
+    return None;
+  }
+  if !owner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+    return None;
+  }
+  if repo.is_empty() || repo.len() > 100 {
+    return None;
+  }
+  if repo == "." || repo == ".." {
+    return None;
+  }
+  if !repo
+    .bytes()
+    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+  {
+    return None;
+  }
+  Some(format!("{owner}/{repo}"))
+}
+
+fn compose_fork_version(package_version: &str, revision: Option<&str>) -> String {
+  let Some(raw) = revision else {
+    return package_version.to_string();
+  };
+  if raw.is_empty() || raw.len() > 6 {
+    return package_version.to_string();
+  }
+  if !raw.bytes().all(|b| b.is_ascii_digit()) {
+    return package_version.to_string();
+  }
+  match raw.parse::<u32>() {
+    Ok(value) if value >= 1 => format!("{package_version}.{value}"),
+    _ => package_version.to_string(),
+  }
+}
+
+fn configured_update_repo_slug() -> Option<String> {
+  normalize_repo_slug(option_env!("MAAM_UPDATE_REPO"))
+}
+
+fn current_fork_version(package_version: &str) -> String {
+  compose_fork_version(package_version, option_env!("MAAM_FORK_REVISION"))
+}
+
+fn latest_manifest_url(slug: &str) -> String {
+  format!("https://github.com/{slug}/releases/latest/download/latest.json")
+}
+
+fn github_latest_api_url(slug: &str) -> String {
+  format!("https://api.github.com/repos/{slug}/releases/latest")
+}
+
+fn releases_page_url(slug: &str) -> String {
+  format!("https://github.com/{slug}/releases")
+}
+
+fn is_download_url_for_configured_slug(slug: Option<&str>, url: &str) -> bool {
+  let Some(normalized) = normalize_repo_slug(slug) else {
+    return false;
+  };
+  let Some((owner, repo)) = normalized.split_once('/') else {
+    return false;
+  };
+  let Ok(parsed) = Url::parse(url.trim()) else {
+    return false;
+  };
+  if parsed.scheme() != "https" {
+    return false;
+  }
+  if !parsed
+    .host_str()
+    .map_or(false, |host| host.eq_ignore_ascii_case("github.com"))
+  {
+    return false;
+  }
+  let mut segments = match parsed.path_segments() {
+    Some(segments) => segments,
+    None => return false,
+  };
+  let Some(url_owner) = segments.next() else {
+    return false;
+  };
+  let Some(url_repo) = segments.next() else {
+    return false;
+  };
+  let Some(releases) = segments.next() else {
+    return false;
+  };
+  let Some(download) = segments.next() else {
+    return false;
+  };
+  if !url_owner.eq_ignore_ascii_case(owner) || !url_repo.eq_ignore_ascii_case(repo) {
+    return false;
+  }
+  if releases != "releases" || download != "download" {
+    return false;
+  }
+  segments.any(|segment| !segment.is_empty())
+}
 
 static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -326,21 +432,39 @@ async fn fetch_text_with_status(
 }
 
 pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, String> {
-  let current_version = app.package_info().version.to_string();
+  let package_version = app.package_info().version.to_string();
+  let current_version = current_fork_version(&package_version);
+  let Some(slug) = configured_update_repo_slug() else {
+    return Ok(UpdateCheckResult {
+      current_version: current_version.clone(),
+      latest_version: current_version,
+      has_update: false,
+      release_notes: "此版本未设定更新来源，不会自动检查更新。".to_string(),
+      pub_date: None,
+      download_url: None,
+      sha256: None,
+      filename: None,
+      size: None,
+      release_page_url: String::new(),
+    });
+  };
+  let manifest_url = latest_manifest_url(&slug);
+  let api_url = github_latest_api_url(&slug);
+  let releases_url = releases_page_url(&slug);
   let platform_key = crate::platform::current_platform_name();
   let user_agent = format!("multi-agent-account-manager/{current_version}");
 
   if let Ok((200..=299, body)) =
-    fetch_text_with_status(app, LATEST_MANIFEST_URL, &user_agent, Some("application/json")).await
+    fetch_text_with_status(app, &manifest_url, &user_agent, Some("application/json")).await
   {
     if let Ok(manifest) = serde_json::from_str::<LatestManifest>(&body) {
       let latest_version = clean_version(&manifest.version).to_string();
       let asset = manifest.platforms.get(platform_key);
       let has_update = is_newer_version(&current_version, &latest_version);
       return Ok(UpdateCheckResult {
-        current_version,
+        current_version: current_version.clone(),
         latest_version: if latest_version.is_empty() {
-          app.package_info().version.to_string()
+          current_version.clone()
         } else {
           latest_version
         },
@@ -353,14 +477,14 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
         size: asset.and_then(|a| a.size),
         release_page_url: manifest
           .release_page_url
-          .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+          .unwrap_or_else(|| releases_url.clone()),
       });
     }
   }
 
   let (status, body) = fetch_text_with_status(
     app,
-    GITHUB_LATEST_API_URL,
+    &api_url,
     &user_agent,
     Some("application/vnd.github+json"),
   )
@@ -377,7 +501,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
       sha256: None,
       filename: None,
       size: None,
-      release_page_url: RELEASES_PAGE_URL.to_string(),
+      release_page_url: releases_url.clone(),
     });
   }
 
@@ -407,7 +531,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     size: asset.map(|a| a.size),
     release_page_url: release
       .html_url
-      .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
+      .unwrap_or_else(|| releases_url.clone()),
   })
 }
 
@@ -829,8 +953,13 @@ pub async fn download_and_install_update(
   req: InstallUpdateRequest,
 ) -> Result<InstallUpdateOutcome, String> {
   let validated_url = validate_download_url(&req.download_url)?;
+  let configured_slug = configured_update_repo_slug();
+  if !is_download_url_for_configured_slug(configured_slug.as_deref(), validated_url.as_str()) {
+    return Err("更新包来源与本版本的更新来源不符，已取消下载".to_string());
+  }
   let _guard = UpdateLockGuard::try_acquire()?;
-  let current_version = app.package_info().version.to_string();
+  let package_version = app.package_info().version.to_string();
+  let current_version = current_fork_version(&package_version);
   let user_agent = format!("multi-agent-account-manager/{current_version}");
   let fallback_name = default_filename_for_platform(&req.version, validated_url.as_str());
   let filename = sanitize_filename(req.filename.as_deref(), &fallback_name);
@@ -1123,4 +1252,154 @@ pub async fn fetch_community_qr(force: bool) -> Result<CommunityQrInfo, String> 
   let mut guard = cache_lock.lock().await;
   *guard = Some((std::time::Instant::now(), info.clone()));
   Ok(info)
+}
+
+#[cfg(test)]
+mod fork_update_tests {
+  use super::*;
+
+  #[test]
+  fn normalize_repo_slug_accepts_valid_slugs() {
+    assert_eq!(
+      normalize_repo_slug(Some("owner/repo")),
+      Some("owner/repo".to_string())
+    );
+    assert_eq!(
+      normalize_repo_slug(Some("  owner/repo  ")),
+      Some("owner/repo".to_string())
+    );
+    assert_eq!(
+      normalize_repo_slug(Some("Owner-1/repo.name_2-x")),
+      Some("Owner-1/repo.name_2-x".to_string())
+    );
+    let owner_39 = "a".repeat(39);
+    let slug_39 = format!("{owner_39}/repo");
+    assert_eq!(normalize_repo_slug(Some(&slug_39)), Some(slug_39.clone()));
+    let repo_100 = "r".repeat(100);
+    let slug_repo_100 = format!("owner/{repo_100}");
+    assert_eq!(
+      normalize_repo_slug(Some(&slug_repo_100)),
+      Some(slug_repo_100.clone())
+    );
+  }
+
+  #[test]
+  fn normalize_repo_slug_rejects_invalid_slugs() {
+    assert_eq!(normalize_repo_slug(None), None);
+    assert_eq!(normalize_repo_slug(Some("")), None);
+    assert_eq!(normalize_repo_slug(Some("   ")), None);
+    assert_eq!(normalize_repo_slug(Some("owner")), None);
+    assert_eq!(normalize_repo_slug(Some("owner/repo/extra")), None);
+    assert_eq!(normalize_repo_slug(Some("owner//repo")), None);
+    assert_eq!(normalize_repo_slug(Some("/repo")), None);
+    assert_eq!(normalize_repo_slug(Some("owner/")), None);
+    assert_eq!(normalize_repo_slug(Some("own er/repo")), None);
+    assert_eq!(normalize_repo_slug(Some("owner/re po")), None);
+    assert_eq!(normalize_repo_slug(Some("-owner/repo")), None);
+    assert_eq!(normalize_repo_slug(Some("owner/.")), None);
+    assert_eq!(normalize_repo_slug(Some("owner/..")), None);
+    let owner_40 = "a".repeat(40);
+    let slug_40 = format!("{owner_40}/repo");
+    assert_eq!(normalize_repo_slug(Some(&slug_40)), None);
+    let repo_101 = "r".repeat(101);
+    let slug_repo_101 = format!("owner/{repo_101}");
+    assert_eq!(normalize_repo_slug(Some(&slug_repo_101)), None);
+    assert_eq!(normalize_repo_slug(Some("owner/repo!")), None);
+    assert_eq!(normalize_repo_slug(Some("öwner/repo")), None);
+  }
+
+  #[test]
+  fn compose_fork_version_handles_revisions() {
+    assert_eq!(compose_fork_version("0.8.0", None), "0.8.0");
+    assert_eq!(compose_fork_version("0.8.0", Some("1")), "0.8.0.1");
+    assert_eq!(compose_fork_version("0.8.0", Some("0")), "0.8.0");
+    assert_eq!(compose_fork_version("0.8.0", Some("x")), "0.8.0");
+    assert_eq!(compose_fork_version("0.8.0", Some(" 3 ")), "0.8.0");
+    assert_eq!(compose_fork_version("0.8.0", Some("1234567")), "0.8.0");
+    assert_eq!(compose_fork_version("0.8.0", Some("123456")), "0.8.0.123456");
+    assert_eq!(compose_fork_version("0.8.0", Some("+1")), "0.8.0");
+    assert_eq!(compose_fork_version("0.8.0", Some("")), "0.8.0");
+    assert_eq!(compose_fork_version("0.8.0", Some("000001")), "0.8.0.1");
+  }
+
+  #[test]
+  fn update_url_builders_use_slug() {
+    assert_eq!(
+      latest_manifest_url("owner/repo"),
+      "https://github.com/owner/repo/releases/latest/download/latest.json"
+    );
+    assert_eq!(
+      github_latest_api_url("owner/repo"),
+      "https://api.github.com/repos/owner/repo/releases/latest"
+    );
+    assert_eq!(
+      releases_page_url("owner/repo"),
+      "https://github.com/owner/repo/releases"
+    );
+  }
+
+  #[test]
+  fn download_url_ownership_check() {
+    assert!(is_download_url_for_configured_slug(
+      Some("owner/repo"),
+      "https://github.com/owner/repo/releases/download/v0.8.0.1/account-manager-windows-x64-setup.exe"
+    ));
+    assert!(is_download_url_for_configured_slug(
+      Some("owner/repo"),
+      "https://github.com/Owner/Repo/releases/download/v0.8.0.1/x.exe"
+    ));
+    assert!(is_download_url_for_configured_slug(
+      Some("Owner/Repo"),
+      "https://github.com/owner/repo/releases/download/v0.8.0.1/x.exe"
+    ));
+    assert!(!is_download_url_for_configured_slug(
+      Some("owner/repo"),
+      "https://github.com/other/repo/releases/download/x/y.exe"
+    ));
+    assert!(!is_download_url_for_configured_slug(
+      Some("owner/repo"),
+      "https://github.com/owner/other/releases/download/x/y.exe"
+    ));
+    assert!(!is_download_url_for_configured_slug(
+      Some("owner/repo"),
+      "https://github.com/owner/repo-evil/releases/download/x/y.exe"
+    ));
+    assert!(!is_download_url_for_configured_slug(
+      Some("owner/repo"),
+      "https://github.com/owner/repo/releases/downloadX"
+    ));
+    assert!(!is_download_url_for_configured_slug(
+      Some("owner/repo"),
+      "https://github.com/owner/repo/releases/downloadX/x/y.exe"
+    ));
+    assert!(!is_download_url_for_configured_slug(
+      None,
+      "https://github.com/owner/repo/releases/download/x/y.exe"
+    ));
+    assert!(!is_download_url_for_configured_slug(
+      Some("not-a-slug"),
+      "https://github.com/owner/repo/releases/download/x/y.exe"
+    ));
+    assert!(!is_download_url_for_configured_slug(
+      Some("owner/repo"),
+      "http://github.com/owner/repo/releases/download/x/y.exe"
+    ));
+    assert!(!is_download_url_for_configured_slug(
+      Some("owner/repo"),
+      "https://example.com/owner/repo/releases/download/x/y.exe"
+    ));
+    assert!(!is_download_url_for_configured_slug(
+      Some("owner/repo"),
+      "https://github.com/owner/repo/releases/download/"
+    ));
+  }
+
+  #[test]
+  fn fork_version_comparisons() {
+    assert!(is_newer_version("0.8.0", "0.8.0.1"));
+    assert!(is_newer_version("0.8.0.1", "0.8.0.2"));
+    assert!(is_newer_version("0.8.0.2", "0.8.1.1"));
+    assert!(!is_newer_version("0.8.0.2", "0.8.0.2"));
+    assert!(!is_newer_version("0.8.0.2", "0.8.0.1"));
+  }
 }
