@@ -41,6 +41,7 @@ pub enum CloudSyncProvider {
   Cloudflare,
   GithubGist,
   SelfHosted,
+  GoogleDrive,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

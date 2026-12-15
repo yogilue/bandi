@@ -11048,6 +11048,10 @@ body.wx-col-resizing * {
   margin-bottom: 10px;
 }
 
+.cloud-provider-tabs.cols-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
 .self-hosted-server-url {
   font-size: 11px;
   color: var(--wx-text-sub, var(--text-sub));

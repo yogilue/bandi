@@ -2,6 +2,7 @@
 mod browser_bridge;
 mod desktop_tools;
 mod extensions;
+mod google_drive_sync;
 mod group_orchestrator;
 mod group_transport;
 #[cfg(desktop)]
@@ -2118,6 +2119,37 @@ async fn scan_sync_qr_code(
 }
 
 #[tauri::command]
+async fn start_google_drive_login(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  config: CloudSyncRequestConfig,
+  language: Option<String>,
+) -> Result<google_drive_sync::GoogleDriveLoginResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以登录 Google 云端硬盘".to_string());
+  }
+  let login =
+    google_drive_sync::start_login(&config.username, &config.password, language.as_deref())
+      .await?;
+  let mut saved = config;
+  saved.provider = storage::CloudSyncProvider::GoogleDrive;
+  saved.auth_token = login.refresh_token.clone();
+  saved.auth_header_name = login.account.clone();
+  mgr.save_google_drive_login(&app, &saved).await?;
+  Ok(login)
+}
+
+#[tauri::command]
+fn cancel_google_drive_login(webview: tauri::Webview) -> Result<(), String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以取消 Google 登录".to_string());
+  }
+  google_drive_sync::cancel_login();
+  Ok(())
+}
+
+#[tauri::command]
 async fn test_cloud_sync(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3253,6 +3285,8 @@ pub fn run() {
       test_webdav_sync,
       push_webdav_sync,
       pull_webdav_sync,
+      start_google_drive_login,
+      cancel_google_drive_login,
       test_cloud_sync,
       push_cloud_sync,
       pull_cloud_sync,

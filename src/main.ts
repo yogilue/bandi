@@ -74,6 +74,7 @@ import type {
   CloudSyncProvider,
   CloudSyncPushResult,
   CloudSyncTestResult,
+  GoogleDriveLoginResult,
   LanSyncShareInfo,
   ManagerSnapshot,
   NotificationClickTarget,
@@ -453,6 +454,7 @@ type ModalMode =
       selfHostedDevices?: SelfHostedDeviceInfo[] | null;
       selfHostedRevokingId?: string | null;
       selfHostedLogoutBusy?: boolean;
+      googleLoginBusy?: boolean;
       webdavTestBusy?: boolean;
       webdavPushBusy?: boolean;
       webdavPullBusy?: boolean;
@@ -3255,8 +3257,27 @@ function renderAppLogoSvg(className: string): string {
   return `<svg class="${className}" viewBox="0 0 512 512" aria-label="叠号" role="img"><rect x="20" y="20" width="472" height="472" rx="112" fill="#1556E8"/><rect x="127" y="130" width="302" height="210" rx="36" fill="#65DED0"/><rect x="83" y="172" width="302" height="210" rx="36" fill="#F7FAFF"/><circle cx="234" cy="247" r="33" fill="#1556E8"/><path d="M 167 333 C 167 308 190 290 220 290 H 248 C 278 290 301 308 301 333 Q 301 342 292 342 H 176 Q 167 342 167 333 Z" fill="#1556E8"/></svg>`;
 }
 
-function normalizeCloudProviderUi(provider?: CloudSyncProvider | null): "self_hosted" | "webdav" {
+function normalizeCloudProviderUi(
+  provider?: CloudSyncProvider | null
+): "self_hosted" | "webdav" | "google_drive" {
+  if (provider === "google_drive") return "google_drive";
   return provider === "webdav" ? "webdav" : "self_hosted";
+}
+
+function parseGoogleClientJson(raw: string): { clientId: string; clientSecret: string } | null {
+  const text = raw.trim();
+  if (!text.startsWith("{")) return null;
+  try {
+    const data = JSON.parse(text) as Record<string, unknown>;
+    const node = (data.installed ?? data.web ?? data) as Record<string, unknown> | null;
+    if (!node || typeof node !== "object") return null;
+    const clientId = typeof node.client_id === "string" ? node.client_id.trim() : "";
+    if (!clientId) return null;
+    const clientSecret = typeof node.client_secret === "string" ? node.client_secret.trim() : "";
+    return { clientId, clientSecret };
+  } catch {
+    return null;
+  }
 }
 
 function loadSavedIncludeProxy(fallback: boolean): boolean {
@@ -3304,6 +3325,17 @@ function getCloudSyncIndicator(state: ManagerSnapshot): {
         host || "-",
         badgeText
       ),
+    };
+  }
+  if (w.provider === "google_drive" && w.authToken) {
+    const account = w.authHeaderName || t("Google 账号");
+    const auto = Boolean(w.autoSyncEnabled);
+    return {
+      dotClass: auto ? "online" : "idle",
+      badgeClass: auto ? "online" : "offline",
+      badgeText: auto ? t("Google 云端硬盘已启用") : t("Google 云端硬盘已登录"),
+      subtitle: account,
+      tooltip: t("Google 云端硬盘同步 · {0}", account),
     };
   }
   if (w.provider === "webdav" && w.autoSyncEnabled) {
@@ -6379,6 +6411,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         modal.selfHostedPullEventsBusy ||
         modal.selfHostedDevicesBusy ||
         modal.selfHostedLogoutBusy ||
+        modal.googleLoginBusy ||
         Boolean(modal.selfHostedRevokingId) ||
         modal.cloudConfigQrBusy ||
         modal.cloudConfigImportBusy ||
@@ -6532,10 +6565,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             </div>
           </details>
         `;
+              const showGoogleDriveTab = !isMobilePlatform(state.platform);
               const providerTabsHtml = `
-            <div class="cloud-provider-tabs">
+            <div class="cloud-provider-tabs ${showGoogleDriveTab ? "cols-3" : ""}">
               <button class="cloud-provider-tab ${modal.cloudProvider === "self_hosted" ? "active" : ""}" data-cloud-provider="self_hosted" type="button" ${busyAny ? "disabled" : ""}>${tHtml("自建同步服务")}</button>
               <button class="cloud-provider-tab ${modal.cloudProvider === "webdav" ? "active" : ""}" data-cloud-provider="webdav" type="button" ${busyAny ? "disabled" : ""}>WebDAV</button>
+              ${showGoogleDriveTab ? `<button class="cloud-provider-tab ${modal.cloudProvider === "google_drive" ? "active" : ""}" data-cloud-provider="google_drive" type="button" ${busyAny ? "disabled" : ""}>${tHtml("Google 云端硬盘")}</button>` : ""}
             </div>
         `;
               if (modal.cloudProvider === "self_hosted") {
@@ -6653,7 +6688,31 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${qrDetailsHtml(tHtml("已有设备？扫码或粘贴配置串快速接入"), false)}
         `;
               }
+              const isGoogleDrive = modal.cloudProvider === "google_drive";
+              const googleLoggedIn = isGoogleDrive && Boolean(modal.cloudAuthTokenDraft.trim());
+              const googleAccount = modal.cloudAuthHeaderDraft.trim();
+              const googleDriveConfigHtml = `
+          <div class="sync-section">
+            <div class="sync-section-title">${tHtml("Google 云端硬盘同步")}</div>
+            <div class="modal-hint">${tHtml("备份保存在你自己 Google 云端硬盘的应用专属隐藏文件夹，所有数据均在本机 AES-256-GCM 端到端加密后上传。需要先在 Google Cloud 创建自己的 OAuth 客户端（应用类型选「桌面应用」）并启用 Google Drive API，每台电脑都填写同一组客户端 ID；也可以把 Google 提供的 JSON 内容直接粘贴到客户端 ID 输入框。")}</div>
+            ${providerTabsHtml}
+            <div class="sync-inline-row">
+              <input id="sync-webdav-user" class="modal-input" maxlength="256" placeholder="${tHtml("OAuth 客户端 ID（Client ID）")}" value="${escapeHtml(modal.webdavUserDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+              <input id="sync-webdav-pass" class="modal-input" type="password" maxlength="256" placeholder="${tHtml("客户端密钥（Client secret）")}" value="${escapeHtml(modal.webdavPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+            </div>
+            <div class="sync-inline-row">
+              <button id="sync-gdrive-login-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.googleLoginBusy ? t("等待浏览器授权...") : googleLoggedIn ? t("重新登录 Google") : t("使用 Google 登录")}</button>
+              ${modal.googleLoginBusy ? `<button id="sync-gdrive-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>` : ""}
+              <span class="modal-desc">${googleLoggedIn ? tHtml("已登录：{0}", escapeHtml(googleAccount || t("Google 账号"))) : tHtml("尚未登录 Google")}</span>
+            </div>
+            <div class="sync-inline-row">
+              <input id="sync-webdav-filename" class="modal-input" maxlength="128" placeholder="${tHtml("同步文件名（默认 maam-sync.maam）")}" value="${escapeHtml(modal.webdavFilenameDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+              <button id="sync-webdav-test-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavTestBusy ? t("测试中...") : t("测试连接")}</button>
+            </div>
+            ${modal.webdavHint ? `<div class="modal-hint">${escapeHtml(tBackend(modal.webdavHint))}</div>` : ""}
+          </div>`;
               return `
+          ${isGoogleDrive ? googleDriveConfigHtml : `
           <div class="sync-section">
             <div class="sync-section-title">${tHtml("WebDAV 私有云配置")}</div>
             <div class="modal-hint">${tHtml("支持坚果云、Nextcloud、AList / OpenList、NAS 等标准 WebDAV，所有数据均在本机 AES-256-GCM 端到端加密后上传。")}</div>
@@ -6668,7 +6727,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <button id="sync-webdav-test-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavTestBusy ? t("测试中...") : t("测试连接")}</button>
             </div>
             ${modal.webdavHint ? `<div class="modal-hint">${escapeHtml(tBackend(modal.webdavHint))}</div>` : ""}
-          </div>
+          </div>`}
           <div class="sync-section">
             <div class="sync-section-title">${tHtml("端到端加密上传与合并")}</div>
             <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置/输入端到端加密口令（至少 4 位，两端需一致）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
@@ -6678,7 +6737,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             </div>
           </div>
           <div class="sync-section webdav-auto-box">
-            <div class="sync-section-title">${tHtml("WebDAV 定时自动同步")}</div>
+            <div class="sync-section-title">${isGoogleDrive ? tHtml("Google 云端硬盘定时自动同步") : tHtml("WebDAV 定时自动同步")}</div>
             <label class="sync-relay-toggle">
               <input id="sync-webdav-auto-enabled" type="checkbox" ${modal.webdavAutoEnabled ? "checked" : ""} ${busyAny ? "disabled" : ""} />
               <span>${tHtml("开启后台定时自动推送变更")}</span>
@@ -13613,6 +13672,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const savedIncludeProxy = loadSavedIncludeProxy(Boolean(w?.autoIncludeProxy));
     const preferCloudTab = Boolean(
       (w?.provider === "self_hosted" && (w.url?.trim() || w.authToken?.trim())) ||
+        (w?.provider === "google_drive" && w.authToken?.trim()) ||
         w?.autoSyncEnabled
     );
     await setModal({
@@ -16584,6 +16644,59 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
       }
     }
+  });
+
+  document.querySelector<HTMLInputElement>("#sync-webdav-user")?.addEventListener("paste", (ev) => {
+    if (modal.kind !== "sync" || modal.cloudProvider !== "google_drive") return;
+    const parsed = parseGoogleClientJson(ev.clipboardData?.getData("text") ?? "");
+    if (!parsed) return;
+    ev.preventDefault();
+    modal.webdavUserDraft = parsed.clientId;
+    modal.webdavPassDraft = parsed.clientSecret;
+    modal.error = undefined;
+    modal.webdavHint = undefined;
+    render();
+  });
+
+  document.querySelector("#sync-gdrive-login-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.googleLoginBusy) return;
+    if (!cur.webdavUserDraft.trim()) {
+      cur.error = t("请先填写 OAuth 客户端 ID");
+      render();
+      return;
+    }
+    cur.googleLoginBusy = true;
+    cur.error = undefined;
+    cur.webdavHint = t("已打开系统浏览器，请在浏览器完成 Google 授权后回到这里");
+    render();
+    try {
+      const res = await invoke<GoogleDriveLoginResult>("start_google_drive_login", {
+        config: buildCloudRequestConfig(cur),
+        language: getLanguage(),
+      });
+      if (modal === cur) {
+        cur.cloudAuthTokenDraft = res.refreshToken;
+        cur.cloudAuthHeaderDraft = res.account;
+        cur.webdavHint = res.account
+          ? t("Google 登录成功：{0}", res.account)
+          : t("Google 登录成功");
+      }
+    } catch (err) {
+      if (modal === cur) {
+        cur.error = String(err);
+        cur.webdavHint = undefined;
+      }
+    } finally {
+      if (modal === cur) {
+        cur.googleLoginBusy = false;
+        render();
+      }
+    }
+  });
+
+  document.querySelector("#sync-gdrive-cancel-btn")?.addEventListener("click", () => {
+    void invoke("cancel_google_drive_login").catch(() => {});
   });
 
   document.querySelector("#sync-webdav-test-btn")?.addEventListener("click", async () => {

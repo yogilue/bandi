@@ -25,7 +25,8 @@ export type CloudSyncProvider =
   | "http"
   | "cloudflare"
   | "github_gist"
-  | "self_hosted";
+  | "self_hosted"
+  | "google_drive";
 
 export interface SelfHostedSyncStatus {
   connected: boolean;
@@ -738,6 +739,11 @@ export interface LanSyncShareInfo {
 export interface ScanQrResult {
   content: string;
   cancelled: boolean;
+}
+
+export interface GoogleDriveLoginResult {
+  refreshToken: string;
+  account: string;
 }
 
 export interface CloudSyncTestResult {

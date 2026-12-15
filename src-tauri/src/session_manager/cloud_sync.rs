@@ -1569,6 +1569,17 @@ impl SessionManager {
     Ok(())
   }
 
+  /// Google 登入成功後立刻把用戶端資料與 refresh token 存起來（不動自動同步的開關）。
+  pub async fn save_google_drive_login(
+    &self,
+    app: &AppHandle,
+    cfg: &crate::sync_bundle::CloudSyncRequestConfig,
+  ) -> Result<(), String> {
+    self
+      .persist_cloud_sync_config(app, cfg, None, None, None, Some("已登录 Google 云端硬盘"))
+      .await
+  }
+
   pub async fn test_cloud_sync(
     &self,
     app: &AppHandle,

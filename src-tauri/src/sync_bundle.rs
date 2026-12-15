@@ -1474,6 +1474,7 @@ pub fn validate_cloud_sync_request_config(
       }
       Ok(())
     }
+    CloudSyncProvider::GoogleDrive => crate::google_drive_sync::validate_config(cfg),
   }
 }
 
@@ -1778,6 +1779,7 @@ pub async fn test_cloud_sync_connection(
     CloudSyncProvider::SelfHosted => {
       crate::self_hosted_sync::test_connection(app, &cfg.url, &cfg.auth_token).await
     }
+    CloudSyncProvider::GoogleDrive => crate::google_drive_sync::test_connection(cfg).await,
   }
 }
 
@@ -1896,6 +1898,10 @@ pub async fn upload_cloud_sync_bundle(
       )
       .await?;
       Ok((format!("{clean_base}/v1/snapshot"), None))
+    }
+    CloudSyncProvider::GoogleDrive => {
+      let remote = crate::google_drive_sync::upload_bundle(cfg, encrypted_json).await?;
+      Ok((remote, None))
     }
   }
 }
@@ -2050,6 +2056,7 @@ pub async fn download_cloud_sync_bundle(
     CloudSyncProvider::SelfHosted => {
       crate::self_hosted_sync::pull_snapshot(app, &cfg.url, &cfg.auth_token).await
     }
+    CloudSyncProvider::GoogleDrive => crate::google_drive_sync::download_bundle(cfg).await,
   }
 }
 

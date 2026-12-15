@@ -122,6 +122,8 @@ const APP_COMMANDS: &[&str] = &[
   "test_webdav_sync",
   "push_webdav_sync",
   "pull_webdav_sync",
+  "start_google_drive_login",
+  "cancel_google_drive_login",
   "test_cloud_sync",
   "push_cloud_sync",
   "pull_cloud_sync",

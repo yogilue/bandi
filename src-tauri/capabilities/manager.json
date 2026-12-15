@@ -130,6 +130,8 @@
     "allow-test-webdav-sync",
     "allow-push-webdav-sync",
     "allow-pull-webdav-sync",
+    "allow-start-google-drive-login",
+    "allow-cancel-google-drive-login",
     "allow-test-cloud-sync",
     "allow-push-cloud-sync",
     "allow-pull-cloud-sync",
