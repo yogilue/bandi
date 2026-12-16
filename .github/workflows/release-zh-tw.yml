@@ -1,7 +1,11 @@
-# Builds the Traditional Chinese fork for Windows x64 and macOS (universal) and publishes a
+# Builds the Traditional Chinese fork for Windows x64, Windows x86 and macOS (universal) and publishes a
 # GitHub Release in THIS repository. Run it by hand: Actions -> "Release (zh-TW fork)" -> Run workflow.
 # Release tags are v<upstream version>.<revision>, e.g. v0.8.0.1; the app's updater follows them.
-# Needs no secrets. Derived from release.yml (desktop + publish jobs, without the private overlay).
+# The release is created as a draft unless the `draft` input is switched off; a draft is visible to
+# maintainers only and the in-app updater ignores it until it is published.
+# Needs no secrets. Two optional repository secrets, MAAM_GOOGLE_CLIENT_ID and MAAM_GOOGLE_CLIENT_SECRET,
+# compile in the built-in Google sign-in; without them the build simply has none.
+# Derived from the upstream release workflow (desktop + publish jobs, without the private overlay).
 name: Release (zh-TW fork)
 
 on:
@@ -12,6 +16,11 @@ on:
         required: true
         type: string
         default: '1'
+      draft:
+        description: create the release as a draft, to be checked and published by hand
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -64,6 +73,11 @@ jobs:
             echo "::error::Release $tag already exists in this repository" >&2
             exit 1
           fi
+          existing_tags=$(gh api "repos/${GITHUB_REPOSITORY}/releases" --paginate --jq '.[].tag_name')
+          if printf '%s\n' "$existing_tags" | grep -Fxq "$tag"; then
+            echo "::error::Release $tag already exists in this repository" >&2
+            exit 1
+          fi
           if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then
             echo "::error::Tag $tag already exists in this repository" >&2
             exit 1
@@ -93,12 +107,18 @@ jobs:
             path: |
               src-tauri/target/universal-apple-darwin/release/bundle/dmg/*.dmg
               src-tauri/target/universal-apple-darwin/release/bundle/macos/account-manager-macos-universal.app.tar.gz
-          - name: Windows
+          - name: Windows x64
             runner: windows-2025
             targets: x86_64-pc-windows-msvc
             build: --target x86_64-pc-windows-msvc --bundles nsis
             artifact: windows-x64-nsis
             path: src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*-setup.exe
+          - name: Windows x86
+            runner: windows-2025
+            targets: i686-pc-windows-msvc
+            build: --target i686-pc-windows-msvc --bundles nsis
+            artifact: windows-x86-nsis
+            path: src-tauri/target/i686-pc-windows-msvc/release/bundle/nsis/*-setup.exe
     steps:
       - uses: actions/checkout@v7
         with:
@@ -113,6 +133,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: ./src-tauri -> target
+          key: ${{ matrix.artifact }}
       - run: npm ci
       - name: Fetch sing-box sidecar binaries
         run: node scripts/fetch-sing-box.mjs --targets ${{ matrix.targets }}
@@ -182,6 +203,10 @@ jobs:
         with:
           name: windows-x64-nsis
           path: ${{ runner.temp }}/artifacts/windows
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows-x86-nsis
+          path: ${{ runner.temp }}/artifacts/windows-x86
       - name: Prepare release assets and latest.json
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
@@ -198,17 +223,20 @@ jobs:
           mac_tar=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.app.tar.gz' -type f | head -n 1)
           mac_dmg=$(find "$RUNNER_TEMP/artifacts/macos" -name '*.dmg' -type f | head -n 1)
           win_exe=$(find "$RUNNER_TEMP/artifacts/windows" -name '*-setup.exe' -type f | head -n 1)
+          win_x86_exe=$(find "$RUNNER_TEMP/artifacts/windows-x86" -name '*-setup.exe' -type f | head -n 1)
 
-          if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ] || [ -z "$win_exe" ]; then
+          if [ -z "$mac_tar" ] || [ -z "$mac_dmg" ] || [ -z "$win_exe" ] || [ -z "$win_x86_exe" ]; then
             echo "Missing required build artifact(s)" >&2
             exit 1
           fi
 
-          cp "$mac_tar" "$pub_dir/account-manager-macos-universal.app.tar.gz"
-          cp "$mac_dmg" "$pub_dir/account-manager-macos-universal.dmg"
-          cp "$win_exe" "$pub_dir/account-manager-windows-x64-setup.exe"
-          zip -q -r "$pub_dir/account-manager-browser-extension.zip" browser-extension \
+          cp "$mac_tar" "$pub_dir/bandi-macos-universal.app.tar.gz"
+          cp "$mac_dmg" "$pub_dir/bandi-macos-universal.dmg"
+          cp "$win_exe" "$pub_dir/bandi-windows-x64-setup.exe"
+          cp "$win_x86_exe" "$pub_dir/bandi-windows-x86-setup.exe"
+          zip -q -r "$pub_dir/bandi-browser-extension.zip" browser-extension \
             -x '*.DS_Store' '*__MACOSX*' '*.map'
+          (cd "$pub_dir" && sha256sum bandi-windows-x64-setup.exe bandi-windows-x86-setup.exe bandi-macos-universal.dmg bandi-macos-universal.app.tar.gz bandi-browser-extension.zip > SHA256SUMS.txt)
 
           version="${VERSION}.${REVISION}"
           tag="$TAG"
@@ -217,18 +245,27 @@ jobs:
             exit 1
           fi
 
-          mac_sha=$(sha256sum "$pub_dir/account-manager-macos-universal.app.tar.gz" | awk '{print $1}')
-          mac_size=$(stat -c%s "$pub_dir/account-manager-macos-universal.app.tar.gz")
-          win_sha=$(sha256sum "$pub_dir/account-manager-windows-x64-setup.exe" | awk '{print $1}')
-          win_size=$(stat -c%s "$pub_dir/account-manager-windows-x64-setup.exe")
+          mac_sha=$(sha256sum "$pub_dir/bandi-macos-universal.app.tar.gz" | awk '{print $1}')
+          mac_size=$(stat -c%s "$pub_dir/bandi-macos-universal.app.tar.gz")
+          win_sha=$(sha256sum "$pub_dir/bandi-windows-x64-setup.exe" | awk '{print $1}')
+          win_size=$(stat -c%s "$pub_dir/bandi-windows-x64-setup.exe")
+          win_x86_sha=$(sha256sum "$pub_dir/bandi-windows-x86-setup.exe" | awk '{print $1}')
+          win_x86_size=$(stat -c%s "$pub_dir/bandi-windows-x86-setup.exe")
 
           base_url="https://github.com/${REPOSITORY}/releases/download/${tag}"
           pub_date=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
 
           {
-            printf '%s\n' "這是基於上游版本 ${VERSION} 的非官方繁體中文（台灣）版本。"
-            printf '%s\n' "此版本未經簽署，Windows 可能出現 SmartScreen 警告，macOS 可能出現 Gatekeeper 警告。"
-            printf '%s\n' "原始提交：https://github.com/${REPOSITORY}/commit/${TARGET_SHA}"
+            printf '%s\n' "班底是 ldjx7/multi-agent-account-manager（疊號）的非官方繁體中文版，這一版以上游 ${VERSION} 為基礎。"
+            printf '\n'
+            printf '%s\n' "下載："
+            printf '%s\n' "- Windows 64 位元：bandi-windows-x64-setup.exe（大多數電腦用這個）"
+            printf '%s\n' "- Windows 32 位元：bandi-windows-x86-setup.exe"
+            printf '%s\n' "- macOS（Apple 晶片與 Intel 通用）：bandi-macos-universal.dmg"
+            printf '\n'
+            printf '%s\n' "安裝檔沒有數位簽章：Windows 會跳出 SmartScreen 警告，macOS 會跳出 Gatekeeper 警告，處理方式見 README。"
+            printf '%s\n' "檔案的 SHA-256 在 SHA256SUMS.txt。"
+            printf '%s\n' "原始碼：https://github.com/${REPOSITORY}/tree/${TARGET_SHA}"
           } > "$pub_dir/release-notes.txt"
           notes=$(cat "$pub_dir/release-notes.txt")
 
@@ -237,12 +274,15 @@ jobs:
             --arg notes "$notes" \
             --arg pub_date "$pub_date" \
             --arg release_page_url "https://github.com/${REPOSITORY}/releases/tag/${tag}" \
-            --arg mac_url "${base_url}/account-manager-macos-universal.app.tar.gz" \
+            --arg mac_url "${base_url}/bandi-macos-universal.app.tar.gz" \
             --arg mac_sha "$mac_sha" \
             --argjson mac_size "$mac_size" \
-            --arg win_url "${base_url}/account-manager-windows-x64-setup.exe" \
+            --arg win_url "${base_url}/bandi-windows-x64-setup.exe" \
             --arg win_sha "$win_sha" \
             --argjson win_size "$win_size" \
+            --arg win_x86_url "${base_url}/bandi-windows-x86-setup.exe" \
+            --arg win_x86_sha "$win_x86_sha" \
+            --argjson win_x86_size "$win_x86_size" \
             '{
               version: $version,
               notes: $notes,
@@ -252,14 +292,20 @@ jobs:
                 macos: {
                   url: $mac_url,
                   sha256: $mac_sha,
-                  filename: "account-manager-macos-universal.app.tar.gz",
+                  filename: "bandi-macos-universal.app.tar.gz",
                   size: $mac_size
                 },
                 windows: {
                   url: $win_url,
                   sha256: $win_sha,
-                  filename: "account-manager-windows-x64-setup.exe",
+                  filename: "bandi-windows-x64-setup.exe",
                   size: $win_size
+                },
+                "windows-x86": {
+                  url: $win_x86_url,
+                  sha256: $win_x86_sha,
+                  filename: "bandi-windows-x86-setup.exe",
+                  size: $win_x86_size
                 }
               }
             }' > "$pub_dir/latest.json"
@@ -269,20 +315,35 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           REPOSITORY: ${{ github.repository }}
           TARGET_SHA: ${{ github.sha }}
+          DRAFT: ${{ inputs.draft }}
         shell: bash
         run: |
           set -euo pipefail
           pub_dir="$RUNNER_TEMP/publish"
           files=(
-            "$pub_dir/account-manager-macos-universal.app.tar.gz"
-            "$pub_dir/account-manager-macos-universal.dmg"
-            "$pub_dir/account-manager-windows-x64-setup.exe"
-            "$pub_dir/account-manager-browser-extension.zip"
+            "$pub_dir/bandi-windows-x64-setup.exe"
+            "$pub_dir/bandi-windows-x86-setup.exe"
+            "$pub_dir/bandi-macos-universal.dmg"
+            "$pub_dir/bandi-macos-universal.app.tar.gz"
+            "$pub_dir/bandi-browser-extension.zip"
             "$pub_dir/latest.json"
+            "$pub_dir/SHA256SUMS.txt"
           )
+          # A draft with the same tag name is invisible to the read-only token of the prepare job;
+          # this job can see drafts, so check again before creating anything.
+          existing_tags=$(gh api "repos/${REPOSITORY}/releases" --paginate --jq '.[].tag_name')
+          if printf '%s\n' "$existing_tags" | grep -Fxq "$TAG"; then
+            echo "::error::A release or draft named $TAG already exists in this repository; delete it or use the next revision" >&2
+            exit 1
+          fi
+          if [ "$DRAFT" = "true" ]; then
+            draft_flag="--draft"
+          else
+            draft_flag="--latest"
+          fi
           gh release create "$TAG" "${files[@]}" \
             --repo "$REPOSITORY" \
             --target "$TARGET_SHA" \
             --title "班底 $TAG" \
             --notes-file "$pub_dir/release-notes.txt" \
-            --latest
+            "$draft_flag"

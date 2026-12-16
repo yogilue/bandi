@@ -18,8 +18,11 @@ Added: Google account sync as a cloud sync provider (one sign-in through the sys
 Added: custom Traditional Chinese installer messages in `src-tauri/nsis/TradChinese.nsh`, so that the message shown when the program is still running cannot be misread.
 加入自訂的繁體中文安裝程式文字，檔案是 `src-tauri/nsis/TradChinese.nsh`，讓程式仍在執行時顯示的訊息不會被誤讀。
 
-Changed: the updater follows the releases of the repository the build came from instead of upstream (`src-tauri/src/updater.rs`, `src-tauri/build.rs`), and a secrets-free release workflow for Windows and macOS (`.github/workflows/release-zh-tw.yml`).
-更新功能改為只跟隨建置來源倉庫的發布，並加入不需金鑰的 Windows 與 macOS 發布流程。
+Changed: the updater follows the releases of the repository the build came from instead of upstream (`src-tauri/src/updater.rs`, `src-tauri/build.rs`), and a release workflow that needs no secrets builds Windows x64, Windows x86 (32-bit) and macOS universal installers, published as a draft first (`.github/workflows/release-zh-tw.yml`). The 32-bit build has its own update channel (`windows-x86` in `latest.json`), and `scripts/fetch-sing-box.mjs` also fetches the 32-bit sidecar. Release assets are named `bandi-*`.
+更新功能改為只跟隨建置來源倉庫的發布。加入不需金鑰的發布流程，建置 Windows 64 位元、Windows 32 位元與 macOS 通用版安裝檔，先建成草稿再公開。32 位元版有自己的更新通道（`latest.json` 裡的 `windows-x86`），`scripts/fetch-sing-box.mjs` 也會抓 32 位元的附屬程式。發布的檔名以 `bandi-` 開頭。
+
+Removed: upstream's own workflows (`.github/workflows/release.yml`, `.github/workflows/sync-server-docker.yml`), which need the upstream author's secrets, and `community.json`, the upstream community-group data file. Replaced: `README.md` and `README.en.md` now describe this edition; `docs/screenshots/`, `website/` and the other upstream folders are unchanged.
+移除上游自己的兩個流程（需要原作者的金鑰）與 `community.json`（原作者交流群的資料）。`README.md` 與 `README.en.md` 換成本版的說明；`docs/screenshots/`、`website/` 與其他上游資料夾沒有改動。
 
 Added: a new default interface look called 「簡潔」 (solid light-grey background, white panels with thin borders, one accent colour, no colourful gradient and no blur); the original look remains unchanged as 「玻璃」, selectable in 設定 →「外觀」→「介面風格」 (two buttons: 「簡潔」「玻璃」). Files: `src/bandi-theme.css` (new; every rule is scoped to the new look), `src/main.ts`, `src/types.ts`, `src/locales/en.ts`.
 加入新的預設介面樣式「簡潔」（純色淺灰背景、白色面板加細邊框、一個強調色，沒有彩色漸層，也沒有模糊）；原來的樣式不變，保留為「玻璃」，在設定 →「外觀」→「介面風格」切換（兩個按鈕：「簡潔」「玻璃」）。檔案：`src/bandi-theme.css`（新檔案；每條規則都只作用在新樣式）、`src/main.ts`、`src/types.ts`、`src/locales/en.ts`。

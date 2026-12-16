@@ -311,6 +311,19 @@ fn sanitize_filename(raw: Option<&str>, fallback: &str) -> String {
   }
 }
 
+/// Key of this build in `latest.json` -> `platforms`, also used to pick a release asset.
+/// 32-bit Windows builds have their own download; every other build uses the platform name.
+fn update_platform_key() -> &'static str {
+  #[cfg(all(windows, target_arch = "x86"))]
+  {
+    "windows-x86"
+  }
+  #[cfg(not(all(windows, target_arch = "x86")))]
+  {
+    crate::platform::current_platform_name()
+  }
+}
+
 fn default_filename_for_platform(version: &str, url: &str) -> String {
   let from_url = Url::parse(url)
     .ok()
@@ -321,13 +334,19 @@ fn default_filename_for_platform(version: &str, url: &str) -> String {
     }
   }
   let ver = clean_version(version);
-  match crate::platform::current_platform_name() {
+  match update_platform_key() {
     "macos" => format!("account-manager-{ver}-macos.app.tar.gz"),
     "windows" => format!("account-manager-{ver}-windows-setup.exe"),
+    "windows-x86" => format!("account-manager-{ver}-windows-x86-setup.exe"),
     "android" => format!("account-manager-{ver}-android.apk"),
     "ios" => "account-manager-ios-unsigned.ipa".to_string(),
     _ => format!("account-manager-{ver}.bin"),
   }
+}
+
+/// A 32-bit Windows installer by its file name ("x86", but not "x86_64").
+fn is_windows_x86_name(name: &str) -> bool {
+  name.contains("x86") && !name.contains("x86_64") && !name.contains("x86-64")
 }
 
 fn select_github_asset<'a>(assets: &'a [GithubAsset], platform: &str) -> Option<&'a GithubAsset> {
@@ -342,12 +361,26 @@ fn select_github_asset<'a>(assets: &'a [GithubAsset], platform: &str) -> Option<
       }),
     "windows" => assets
       .iter()
-      .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
+      .find(|a| {
+        let name = a.name.to_ascii_lowercase();
+        name.ends_with("-setup.exe") && (name.contains("x64") || name.contains("x86_64"))
+      })
       .or_else(|| {
-        assets
-          .iter()
-          .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+        assets.iter().find(|a| {
+          let name = a.name.to_ascii_lowercase();
+          name.ends_with("-setup.exe") && !is_windows_x86_name(&name) && !name.contains("arm64")
+        })
+      })
+      .or_else(|| {
+        assets.iter().find(|a| {
+          let name = a.name.to_ascii_lowercase();
+          name.ends_with(".exe") && !is_windows_x86_name(&name) && !name.contains("arm64")
+        })
       }),
+    "windows-x86" => assets.iter().find(|a| {
+      let name = a.name.to_ascii_lowercase();
+      name.ends_with("-setup.exe") && is_windows_x86_name(&name)
+    }),
     "android" => assets
       .iter()
       .find(|a| a.name.to_ascii_lowercase().ends_with("-release.apk"))
@@ -451,7 +484,7 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
   let manifest_url = latest_manifest_url(&slug);
   let api_url = github_latest_api_url(&slug);
   let releases_url = releases_page_url(&slug);
-  let platform_key = crate::platform::current_platform_name();
+  let platform_key = update_platform_key();
   let user_agent = format!("multi-agent-account-manager/{current_version}");
 
   if let Ok((200..=299, body)) =
@@ -1257,6 +1290,79 @@ pub async fn fetch_community_qr(force: bool) -> Result<CommunityQrInfo, String> 
 #[cfg(test)]
 mod fork_update_tests {
   use super::*;
+
+  fn asset(name: &str) -> GithubAsset {
+    GithubAsset {
+      name: name.to_string(),
+      browser_download_url: format!("https://example.com/{name}"),
+      size: 1,
+      digest: None,
+    }
+  }
+
+  #[test]
+  fn select_github_asset_picks_installer_for_each_platform() {
+    let assets = vec![
+      asset("bandi-macos-universal.app.tar.gz"),
+      asset("bandi-macos-universal.dmg"),
+      asset("bandi-windows-x86-setup.exe"),
+      asset("bandi-windows-x64-setup.exe"),
+      asset("bandi-browser-extension.zip"),
+      asset("latest.json"),
+      asset("SHA256SUMS.txt"),
+    ];
+    assert_eq!(
+      select_github_asset(&assets, "windows").map(|a| a.name.as_str()),
+      Some("bandi-windows-x64-setup.exe")
+    );
+    assert_eq!(
+      select_github_asset(&assets, "windows-x86").map(|a| a.name.as_str()),
+      Some("bandi-windows-x86-setup.exe")
+    );
+    assert_eq!(
+      select_github_asset(&assets, "macos").map(|a| a.name.as_str()),
+      Some("bandi-macos-universal.app.tar.gz")
+    );
+  }
+
+  #[test]
+  fn select_github_asset_treats_x86_64_as_64_bit() {
+    let assets = vec![asset("tool-x86_64-setup.exe"), asset("tool-x86-setup.exe")];
+    assert_eq!(
+      select_github_asset(&assets, "windows").map(|a| a.name.as_str()),
+      Some("tool-x86_64-setup.exe")
+    );
+    assert_eq!(
+      select_github_asset(&assets, "windows-x86").map(|a| a.name.as_str()),
+      Some("tool-x86-setup.exe")
+    );
+  }
+
+  #[test]
+  fn select_github_asset_windows_ignores_x86_only_release() {
+    let assets = vec![asset("tool-x86-setup.exe")];
+    assert!(select_github_asset(&assets, "windows").is_none());
+  }
+
+  #[test]
+  fn select_github_asset_windows_accepts_upstream_x64_name() {
+    let assets = vec![asset("account-manager-windows-x64-setup.exe")];
+    assert_eq!(
+      select_github_asset(&assets, "windows").map(|a| a.name.as_str()),
+      Some("account-manager-windows-x64-setup.exe")
+    );
+  }
+
+  #[test]
+  fn update_platform_key_matches_current_platform_unless_windows_x86() {
+    assert!(!update_platform_key().is_empty());
+    if !cfg!(all(windows, target_arch = "x86")) {
+      assert_eq!(
+        update_platform_key(),
+        crate::platform::current_platform_name()
+      );
+    }
+  }
 
   #[test]
   fn normalize_repo_slug_accepts_valid_slugs() {

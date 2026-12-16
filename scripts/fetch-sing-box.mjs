@@ -22,6 +22,12 @@ const TARGET_ASSETS = {
     outName: "sing-box-x86_64-pc-windows-msvc.exe",
     isZip: true,
   },
+  "i686-pc-windows-msvc": {
+    archive: `sing-box-${SING_BOX_VERSION}-windows-386.zip`,
+    binName: "sing-box.exe",
+    outName: "sing-box-i686-pc-windows-msvc.exe",
+    isZip: true,
+  },
 };
 
 function defaultHostTargets() {
@@ -29,7 +35,7 @@ function defaultHostTargets() {
     return process.arch === "arm64" ? ["aarch64-apple-darwin"] : ["x86_64-apple-darwin"];
   }
   if (process.platform === "win32") {
-    return ["x86_64-pc-windows-msvc"];
+    return process.arch === "ia32" ? ["i686-pc-windows-msvc"] : ["x86_64-pc-windows-msvc"];
   }
   return [];
 }
