@@ -21,6 +21,14 @@ on:
         required: false
         type: boolean
         default: true
+      mac_runner:
+        description: machine type for the macOS build; pick the other one if the job stays queued
+        required: false
+        type: choice
+        default: macos-15-intel
+        options:
+          - macos-15-intel
+          - macos-15
 
 permissions:
   contents: read
@@ -99,8 +107,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # The app is universal (Apple silicon + Intel) whichever machine builds it. The Intel
+          # standard runner is the default because jobs for the arm64 one (macos-15) were not
+          # picked up when this workflow was first run; GitHub keeps Intel runners until 2027.
           - name: macOS
-            runner: macos-15
+            runner: ${{ inputs.mac_runner || 'macos-15-intel' }}
             targets: aarch64-apple-darwin,x86_64-apple-darwin
             build: --target universal-apple-darwin --bundles app
             artifact: macos-universal-dmg

@@ -6,11 +6,13 @@
 
 安裝檔都在 GitHub 的機器上建置，自己的電腦不用裝任何建置工具。
 
-1. 到 GitHub 的「Actions」頁面，選「Release (zh-TW fork)」，按「Run workflow」。如果這個倉庫是 fork，第一次要先在「Actions」頁面按一次啟用。
-2. 輸入 `revision`：下一個還沒用過的正整數（第一次是 1）。`draft` 預設開啟，先不要關。
-3. 流程會建置三個安裝檔（Windows 64 位元、Windows 32 位元、macOS 通用版），再建立發布。這個流程還沒有實際跑過，時間估計要數十分鐘。
+1. 到 GitHub 的「Actions」頁面，選「Release (zh-TW fork)」，按「Run workflow」。如果頁面上顯示工作流程被停用的提示，先按一次啟用。
+2. 輸入 `revision`：下一個還沒用過的正整數（第一次是 1）。`draft` 預設開啟，先不要關。`mac_runner` 用預設值就好。
+3. 流程會建置三個安裝檔（Windows 64 位元、Windows 32 位元、macOS 通用版），再建立發布。兩個 Windows 版各約 11 分鐘；Mac 版要看 GitHub 的機器排隊的情況。
 4. `draft` 開啟時，建立的是草稿：只有維護者看得到，軟體內建的更新也不會看到它。下載草稿裡的安裝檔檢查過之後，在草稿上按「Publish release」才會公開。
 5. 草稿不要了就直接刪掉，同一個 `revision` 可以再用一次。
+
+Mac 版的工作如果一直停在排隊（Queued），最後顯示「The job was not acquired by Runner」，是 GitHub 那一種機器不夠，不是程式有問題。按「Re-run failed jobs」重試，或重新執行一次並把 `mac_runner` 換成另一個選項。兩種機器做出來的都是 Apple 晶片與 Intel 通用的 App。
 
 - 發布標籤是 `v<上游版本>.<revision>`，例如 `v0.8.0.1`。
 - Windows「已安裝的應用程式」裡顯示的版本仍是上游版本，例如 `0.8.0`；軟體裡「檢查更新」的畫面會顯示含修訂號的版本，例如 `0.8.0.1`。
