@@ -295,10 +295,12 @@ export interface AppSettings {
 }
 
 export type AppearanceDensity = "comfortable" | "compact";
+export type AppearanceStyle = "clean" | "glass";
 
 export interface AppearanceConfig {
   accent: string;
   density: AppearanceDensity;
+  style: AppearanceStyle;
   glassBlurPx: number;
   reduceMotion: boolean;
   performanceMode: boolean;

@@ -18,6 +18,7 @@ function localizeAccountAlias(alias: string | null | undefined): string {
   return clean === "已登录账号" ? t("已登录账号") : (alias ?? "");
 }
 import "./styles.css";
+import "./bandi-theme.css";
 import {
   attachLiquidLens,
   animateModalMorphClose,
@@ -1899,6 +1900,7 @@ applyTheme();
 
 const APPEARANCE_STORAGE_KEY = "maam_appearance_v1";
 const ACCENT_PRESETS: Array<{ label: string; color: string }> = [
+  { label: "班底蓝", color: "#1556e8" },
   { label: "紫罗兰", color: "#6d28d9" },
   { label: "科技蓝", color: "#2563eb" },
   { label: "青碧", color: "#0891b2" },
@@ -1909,8 +1911,9 @@ const ACCENT_PRESETS: Array<{ label: string; color: string }> = [
 ];
 
 const DEFAULT_APPEARANCE: AppearanceConfig = {
-  accent: "#2563eb",
+  accent: "#1556e8",
   density: "comfortable",
+  style: "clean",
   glassBlurPx: 28,
   reduceMotion: false,
   performanceMode: false,
@@ -1926,12 +1929,14 @@ function loadAppearanceConfig(): AppearanceConfig {
         ? parsed.accent.trim()
         : DEFAULT_APPEARANCE.accent;
     const density: AppearanceDensity = parsed.density === "compact" ? "compact" : "comfortable";
+    const style: "clean" | "glass" = parsed.style === "glass" ? "glass" : "clean";
     const glassBlurPx = Number.isFinite(Number(parsed.glassBlurPx))
       ? Math.max(0, Math.min(60, Math.round(Number(parsed.glassBlurPx))))
       : DEFAULT_APPEARANCE.glassBlurPx;
     return {
       accent,
       density,
+      style,
       glassBlurPx,
       reduceMotion: Boolean(parsed.reduceMotion),
       performanceMode: Boolean(parsed.performanceMode),
@@ -1969,6 +1974,9 @@ function applyAppearance(): void {
   rootEl.style.setProperty("--accent", appearanceConfig.accent);
   rootEl.style.setProperty("--glass-blur", `${appearanceConfig.glassBlurPx}px`);
   rootEl.dataset.density = appearanceConfig.density;
+  // The clean look is a desktop re-skin; the mobile shell keeps the original glass look.
+  const plat = rootEl.dataset.platform;
+  rootEl.dataset.uiStyle = plat === "android" || plat === "ios" ? "glass" : appearanceConfig.style;
   rootEl.dataset.reduceMotion = appearanceConfig.reduceMotion ? "true" : "false";
   rootEl.dataset.perfMode = appearanceConfig.performanceMode ? "true" : "false";
 }
@@ -3537,7 +3545,7 @@ function renderDesktopTopCapsuleBar(state: ManagerSnapshot): string {
           <button class="glass-seg-btn icon-pill ${themeMode === "dark" ? "active" : ""}" data-appearance-theme="dark" title="${tHtml("夜晚")}" type="button">${ICON_THEME_DARK}</button>
           <button class="glass-seg-btn icon-pill ${themeMode === "system" ? "active" : ""}" data-appearance-theme="system" title="${tHtml("跟随系统")}" type="button">${ICON_THEME_SYSTEM}</button>
         </div>
-        <button id="sync-btn" class="glass-icon-pill ${syncInd?.dotClass === "online" ? "active" : ""}" title="${escapeHtml(syncInd ? syncInd.tooltip : t("多端加密同步"))}" type="button">${ICON_SYNC}</button>
+        <button id="sync-btn" class="glass-icon-pill ${syncInd?.dotClass === "online" ? "active" : ""}" title="${escapeHtml(syncInd ? syncInd.tooltip : t("多端加密同步"))}" type="button">${ICON_SYNC}<span class="glass-icon-pill-label">${tHtml("云端同步")}</span></button>
         ${updateState.result?.hasUpdate ? `<button id="check-update-btn" class="lg-topbar-chip active" title="${tHtml("发现新版本")}" type="button">${tHtml("更新")}</button>` : ""}
         ${winControls}
       </div>
@@ -6821,7 +6829,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         `;
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
-        <div class="modal-card sync-modal-card">
+        <div class="modal-card sync-modal-card" data-sync-tab="${modal.tab}">
           <div class="modal-title">${tHtml("多端加密同步")}</div>
           <div class="sync-tabs">
             <button id="sync-tab-lan" class="sync-tab-btn ${modal.tab === "lan" ? "active" : ""}" type="button" ${busyAny ? "disabled" : ""}>${tHtml("扫码 / 局域网")}</button>
@@ -7198,6 +7206,18 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="appearance-section">
         <div class="appearance-row-head">
           <div>
+            <div class="appearance-title">${tHtml("界面风格")}</div>
+            <div class="appearance-sub">${tHtml("简洁：纯色底与细线边框；玻璃：半透明毛玻璃效果")}</div>
+          </div>
+          <div class="appearance-seg" role="group">
+            <button class="appearance-seg-btn ${appearanceConfig.style === "clean" ? "active" : ""}" data-appearance-style="clean" type="button">${tHtml("简洁")}</button>
+            <button class="appearance-seg-btn ${appearanceConfig.style === "glass" ? "active" : ""}" data-appearance-style="glass" type="button">${tHtml("玻璃")}</button>
+          </div>
+        </div>
+      </div>
+      <div class="appearance-section">
+        <div class="appearance-row-head">
+          <div>
             <div class="appearance-title">${tHtml("主题模式")}</div>
             <div class="appearance-sub">${tHtml("全局浅色 / 深色毛玻璃画布")}</div>
           </div>
@@ -7254,6 +7274,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             })()}
           </div>
         </div>
+        ${appearanceConfig.style === "glass" ? `
         <div class="notify-sound-row">
           <span class="notify-sound-label">${tHtml("毛玻璃模糊强度")}</span>
           <div class="notify-sound-controls">
@@ -7261,6 +7282,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <span id="appearance-blur-val" class="notify-volume-pct">${appearanceConfig.glassBlurPx}px</span>
           </div>
         </div>
+        ` : ""}
       </div>
       <div class="appearance-section">
         <label class="setting-row" style="padding:0;" for="appearance-reduce-motion">
@@ -21950,6 +21972,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       const d = btn.dataset.appearanceDensity as AppearanceDensity | undefined;
       if (d) updateAppearanceConfig({ density: d });
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-appearance-style]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const style = btn.dataset.appearanceStyle as "clean" | "glass" | undefined;
+      if (style === "clean" || style === "glass") updateAppearanceConfig({ style });
     });
   });
   document.querySelector<HTMLInputElement>("#appearance-blur-slider")?.addEventListener("input", (ev) => {
