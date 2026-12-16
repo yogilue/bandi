@@ -9,7 +9,7 @@
 - 加入新的預設介面樣式「簡潔」；在設定 →「外觀」→「介面風格」可以切回原來的「玻璃」樣式。
 - Windows 安裝程式的語言跟隨 Windows 顯示語言：繁體中文或 English，其他 Windows 語言顯示繁體中文。
 - 拿掉「AI 交流群」與「Token 贊助」的入口與圖片。
-- 雲端同步多一個「Google 雲端硬碟」。建置時可以帶入內建的 Google 登入，使用者只要按一個按鈕就能登入，不用自己填用戶端 ID。
+- 雲端同步多一個「Google 帳號」。登入一次，帳號與設定就跟著 Google 帳號到其他電腦；建置時可以帶入內建的 Google 登入，使用者不用填任何東西。
 - 檢查更新改成只看自己這個 fork 的發布，不會被官方版蓋掉。
 
 ## 修改包裡有什麼
@@ -182,7 +182,7 @@ cd src-tauri && cargo test --lib
 `src/main.ts` 很大，衝突多半在這個檔案，解衝突後要確認三件事：
 
 1. 「AI 交流群」和「Token 贊助」的入口沒有跟著上游的修改跑回來。
-2. 「Google 雲端硬碟」分頁還在。
+2. 「雲端自動同步」分頁裡的「Google 帳號」還在。
 3. `npm run gen:zh-tw` 最後一行是「0 problems」。
 
 `npm run gen:zh-tw` 需要 Python 3 與 Node.js。它會重新產生繁體對照表 `src/locales/zh-TW.ts`，上游新增的簡體文字才會被轉成繁體。台灣用語的對照在 `scripts/zh-tw/tw_config.py`。
@@ -211,7 +211,8 @@ MAAM_GOOGLE_CLIENT_ID=<用戶端 ID> MAAM_GOOGLE_CLIENT_SECRET=<用戶端密鑰>
 - 官方安裝檔裡的「社群平台／指紋瀏覽器」是上游沒有公開的付費模組，自己編譯的版本不會有「社群平台／指紋瀏覽器」。
 - 安裝檔沒有數位簽章，Windows 和 macOS 都會警告。
 - 手機版（Android、iOS）不在這個修改包的範圍。
-- Google 雲端硬碟同步只有電腦版有。
+- Google 帳號同步只有電腦版有。
+- 同步是合併的：在一台電腦刪除帳號，不會刪除其他電腦上的帳號；這是原本程式同步的做法，沒有改。
 - 內嵌的各家 AI 網頁本身的語言由該網站決定。
 - 程式檔名仍是 `multi-agent-account-manager.exe`，Windows 的安裝資料夾仍是 `Diehao`，資料資料夾也沿用上游的。這是刻意保留的，帳號與設定才會留著。
 - 介面語言切到簡體中文或 English 時，軟體裡顯示的仍是上游的名稱「叠号」。

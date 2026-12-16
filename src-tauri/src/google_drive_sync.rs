@@ -1,10 +1,18 @@
-//! Google 雲端硬碟同步通道（繁體中文 fork 新增，上游沒有這個檔案）。
+//! Google 帳號同步（繁體中文 fork 新增，上游沒有這個檔案）。
 //!
-//! 做法：使用者自備 Google Cloud 的「電腦版應用程式」OAuth 用戶端，用系統瀏覽器
-//! ＋本機回呼（127.0.0.1 隨機連接埠）＋PKCE 完成 Google 登入，只要求
-//! `drive.appdata` 權限，把端對端加密後的備份檔放進雲端硬碟的應用程式專屬
-//! 隱藏資料夾（appDataFolder）。這個資料夾只有同一個 OAuth 用戶端讀得到，
-//! 所以每台電腦都要填同一組用戶端 ID。
+//! 使用者看到的是「用 Google 帳號登入，資料就跟著這個帳號走」：登入後自動把帳號裡
+//! 已有的資料帶回來合併，沒有就建立，之後自動同步；其他電腦只要登入同一個帳號。
+//!
+//! 做法：用系統瀏覽器＋本機回呼（127.0.0.1 隨機連接埠）＋PKCE 完成 Google 登入，
+//! 只要求 `drive.appdata` 權限，資料放在 Google 給每個應用程式的隱藏空間
+//! （appDataFolder，只有同一個 OAuth 用戶端讀得到）。裡面有兩個檔案：
+//!   - 加密後的同步資料（檔名可設定，預設與其他同步方式相同）
+//!   - `bandi-account-key.json`：記錄資料怎麼加密。`auto` 帶一把隨機金鑰（預設，
+//!     所以其他電腦登入就能解開）；`custom` 表示使用者自訂口令，口令本身不存。
+//! 金鑰檔是唯一依據：互動登入（`connect_account`）與背景同步（`resolve_account_key`）
+//! 都先讀它再決定用哪個口令，讀不懂雲端資料時不覆蓋。
+//!
+//! OAuth 用戶端可以在建置時編譯進去（內建登入），沒有的話由使用者自己填。
 //!
 //! 為了不改動上游的設定結構（方便日後跟進上游更新），沿用既有欄位：
 //!   username         = OAuth 用戶端 ID（Client ID）
@@ -26,7 +34,7 @@ pub struct GoogleDriveLoginResult {
 }
 
 #[cfg(mobile)]
-const MOBILE_UNSUPPORTED: &str = "Google 云端硬盘同步目前仅支持桌面版";
+const MOBILE_UNSUPPORTED: &str = "Google 账号同步目前仅支持桌面版";
 
 fn normalize_filename(raw: Option<&str>) -> Result<String, String> {
   let name = crate::sync_bundle::normalize_cloud_filename(raw);
@@ -158,6 +166,259 @@ pub async fn download_bundle(cfg: &CloudSyncRequestConfig) -> Result<String, Str
   }
 }
 
+pub const AUTO_KEY_PREFIX: &str = "bandi-key-v1:";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountKeyState {
+  Missing,          // no key file in this Google account
+  Auto(String),     // key kept in the Google account; the String is the full passphrase incl. prefix
+  Custom,           // the user chose their own passphrase; nothing secret is stored
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectPlan {
+  /// Data exists in the account: pull and merge with this passphrase, then push the merged result.
+  Restore { passphrase: String, key_to_write: Option<AccountKeyState> },
+  /// No data yet: (write the key marker if given, then) push this computer's data.
+  Create { passphrase: String, key_to_write: Option<AccountKeyState> },
+  /// The data is protected by a custom passphrase this computer does not know.
+  NeedsPassphrase,
+}
+
+pub fn is_auto_key(passphrase: &str) -> bool {
+  passphrase.trim().starts_with(AUTO_KEY_PREFIX)
+}
+
+pub fn generate_account_key() -> String {
+  use base64::Engine;
+  use rand::RngCore;
+  let mut raw = [0u8; 32];
+  rand::rngs::OsRng.fill_bytes(&mut raw);
+  format!(
+    "{AUTO_KEY_PREFIX}{}",
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw)
+  )
+}
+
+pub fn plan_account_connect(
+  key: &AccountKeyState,
+  backup_exists: bool,
+  local_passphrase: &str,
+  typed_passphrase: Option<&str>,
+  fresh_key: &str,
+) -> ConnectPlan {
+  let typed = typed_passphrase
+    .map(str::trim)
+    .filter(|value| !value.is_empty());
+  if let Some(typed) = typed {
+    let key_to_write = if *key != AccountKeyState::Custom {
+      Some(AccountKeyState::Custom)
+    } else {
+      None
+    };
+    return if backup_exists {
+      ConnectPlan::Restore {
+        passphrase: typed.to_string(),
+        key_to_write,
+      }
+    } else {
+      ConnectPlan::Create {
+        passphrase: typed.to_string(),
+        key_to_write,
+      }
+    };
+  }
+  let local = local_passphrase.trim();
+  let local_custom = if local.is_empty() || is_auto_key(local) {
+    None
+  } else {
+    Some(local)
+  };
+  match key {
+    AccountKeyState::Auto(passphrase) => {
+      if backup_exists {
+        ConnectPlan::Restore {
+          passphrase: passphrase.clone(),
+          key_to_write: None,
+        }
+      } else {
+        ConnectPlan::Create {
+          passphrase: passphrase.clone(),
+          key_to_write: None,
+        }
+      }
+    }
+    AccountKeyState::Custom => match local_custom {
+      Some(local) if backup_exists => ConnectPlan::Restore {
+        passphrase: local.to_string(),
+        key_to_write: None,
+      },
+      Some(local) => ConnectPlan::Create {
+        passphrase: local.to_string(),
+        key_to_write: None,
+      },
+      None => ConnectPlan::NeedsPassphrase,
+    },
+    AccountKeyState::Missing => {
+      if backup_exists {
+        match local_custom {
+          Some(local) => ConnectPlan::Restore {
+            passphrase: local.to_string(),
+            key_to_write: Some(AccountKeyState::Custom),
+          },
+          // The key file was removed but this computer still holds the automatic key:
+          // use it and put the key file back.
+          None if is_auto_key(local) => ConnectPlan::Restore {
+            passphrase: local.to_string(),
+            key_to_write: Some(AccountKeyState::Auto(local.to_string())),
+          },
+          None => ConnectPlan::NeedsPassphrase,
+        }
+      } else {
+        ConnectPlan::Create {
+          passphrase: fresh_key.to_string(),
+          key_to_write: Some(AccountKeyState::Auto(fresh_key.to_string())),
+        }
+      }
+    }
+  }
+}
+
+pub const ACCOUNT_NEEDS_PASSPHRASE: &str = "这个 Google 账号里的资料用自定义口令保护，请打开云端同步，点击「立即同步」并输入口令";
+pub const ACCOUNT_NOT_READY: &str = "Google 账号同步尚未完成设置，请打开云端同步并点击「立即同步」";
+pub const ACCOUNT_DATA_UNREADABLE: &str = "Google 账号里的资料无法用账号内的密钥打开；可到「进阶设置」点击「加密上传到云端」，以这台电脑的资料重新建立";
+pub const WRONG_TYPED_PASSPHRASE: &str = "同步口令不正确，请重新输入";
+/// The text `sync_bundle::decrypt_sync_bundle` returns for a wrong passphrase.
+const WRONG_PASSPHRASE_ERROR: &str = "同步口令错误或备份文件已损坏";
+
+pub fn is_wrong_passphrase_error(err: &str) -> bool {
+  err == WRONG_PASSPHRASE_ERROR
+}
+
+/// Which passphrase an unattended or manual run must use, decided by the key file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AccountKeyPlan {
+  /// `changed`: it differs from the locally stored passphrase and must be stored.
+  /// `key_to_write`: the key file is missing and has to be put back before anything is uploaded.
+  Use { passphrase: String, changed: bool, key_to_write: Option<AccountKeyState> },
+  NeedsPassphrase,
+  NotReady,
+}
+
+pub fn plan_account_key(key: &AccountKeyState, local_passphrase: &str) -> AccountKeyPlan {
+  let local = local_passphrase.trim();
+  let local_auto = is_auto_key(local);
+  let local_custom = !local.is_empty() && !local_auto;
+  match key {
+    AccountKeyState::Auto(k) => AccountKeyPlan::Use {
+      passphrase: k.clone(),
+      changed: k != local,
+      key_to_write: None,
+    },
+    AccountKeyState::Custom => {
+      if local_custom {
+        AccountKeyPlan::Use {
+          passphrase: local.to_string(),
+          changed: false,
+          key_to_write: None,
+        }
+      } else {
+        AccountKeyPlan::NeedsPassphrase
+      }
+    }
+    AccountKeyState::Missing => {
+      if local_auto {
+        AccountKeyPlan::Use {
+          passphrase: local.to_string(),
+          changed: false,
+          key_to_write: Some(AccountKeyState::Auto(local.to_string())),
+        }
+      } else if local_custom {
+        AccountKeyPlan::Use {
+          passphrase: local.to_string(),
+          changed: false,
+          key_to_write: Some(AccountKeyState::Custom),
+        }
+      } else {
+        AccountKeyPlan::NotReady
+      }
+    }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedAccountKey { pub passphrase: String, pub changed: bool }
+
+pub async fn write_account_key(
+  cfg: &CloudSyncRequestConfig,
+  state: &AccountKeyState,
+) -> Result<(), String> {
+  #[cfg(desktop)]
+  {
+    imp::write_account_key(&imp::Endpoints::google(), cfg, state).await
+  }
+  #[cfg(mobile)]
+  {
+    let _ = (cfg, state);
+    Err(MOBILE_UNSUPPORTED.to_string())
+  }
+}
+
+/// What the connect flow needs from the app. Implemented by the session manager and by test doubles.
+pub(crate) trait AccountData {
+  type Summary;
+  /// Download, decrypt and merge the account's data. `Ok(None)`: it cannot be opened with this passphrase.
+  async fn pull(&self, passphrase: &str) -> Result<Option<Self::Summary>, String>;
+  /// Encrypt and upload this computer's data. Returns how many accounts were uploaded.
+  async fn push(&self, passphrase: &str) -> Result<usize, String>;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ConnectOutcome<S> {
+  Restored { passphrase: String, summary: S, account_count: usize },
+  Created { passphrase: String, account_count: usize },
+  NeedsPassphrase,
+}
+
+pub(crate) async fn connect_account<D: AccountData>(
+  cfg: &CloudSyncRequestConfig,
+  local_passphrase: &str,
+  typed_passphrase: Option<&str>,
+  data: &D,
+) -> Result<ConnectOutcome<D::Summary>, String> {
+  #[cfg(desktop)]
+  {
+    imp::connect_account(
+      &imp::Endpoints::google(),
+      cfg,
+      local_passphrase,
+      typed_passphrase,
+      data,
+    )
+    .await
+  }
+  #[cfg(mobile)]
+  {
+    let _ = (cfg, local_passphrase, typed_passphrase, data);
+    Err(MOBILE_UNSUPPORTED.to_string())
+  }
+}
+
+pub async fn resolve_account_key(
+  cfg: &CloudSyncRequestConfig,
+  local_passphrase: &str,
+) -> Result<ResolvedAccountKey, String> {
+  #[cfg(desktop)]
+  {
+    imp::resolve_account_key(&imp::Endpoints::google(), cfg, local_passphrase).await
+  }
+  #[cfg(mobile)]
+  {
+    let _ = (cfg, local_passphrase);
+    Err(MOBILE_UNSUPPORTED.to_string())
+  }
+}
+
 pub async fn start_login(
   client_id: &str,
   client_secret: &str,
@@ -189,7 +450,7 @@ pub fn cancel_login() {
 
 #[cfg(desktop)]
 mod imp {
-  use super::{normalize_filename, resolve_client, validate_client_id, validate_config, GoogleDriveLoginResult};
+  use super::{normalize_filename, resolve_client, validate_client_id, validate_config, AccountKeyState, AUTO_KEY_PREFIX, GoogleDriveLoginResult};
   use crate::sync_bundle::{CloudSyncRequestConfig, CloudSyncTestResult, MAX_SYNC_BODY_BYTES};
   use base64::Engine;
   use rand::RngCore;
@@ -243,7 +504,7 @@ mod imp {
       .connect_timeout(Duration::from_secs(15))
       .timeout(Duration::from_secs(120))
       .build()
-      .map_err(|e| format!("初始化 Google 云端硬盘请求失败: {e}"))?;
+      .map_err(|e| format!("初始化 Google 账号同步请求失败: {e}"))?;
     let http_method = reqwest::Method::from_bytes(method.as_bytes())
       .map_err(|_| "不支持的 HTTP 方法".to_string())?;
     let mut req = client.request(http_method, url);
@@ -267,7 +528,7 @@ mod imp {
       .content_length()
       .is_some_and(|n| n > (MAX_SYNC_BODY_BYTES as u64) + 65_536)
     {
-      return Err("Google 云端硬盘备份体积超出限制".to_string());
+      return Err("Google 账号里的同步资料体积超出限制".to_string());
     }
     let body = resp
       .text()
@@ -466,23 +727,23 @@ mod imp {
       || has("ACCESS_TOKEN_SCOPE_INSUFFICIENT")
       || message.contains("insufficient authentication scopes")
     {
-      return "Google 授权范围不足，请重新点击「使用 Google 登录」并同意云端硬盘应用数据权限"
+      return "Google 授权不完整，请重新点击「使用 Google 登录」，并在 Google 的授权画面同意全部权限"
         .to_string();
     }
     if has("storageQuotaExceeded") {
-      return "Google 云端硬盘空间不足，无法上传备份".to_string();
+      return "Google 账号的储存空间不足，无法保存同步资料".to_string();
     }
     if status == 429 || has("rateLimitExceeded") || has("userRateLimitExceeded") {
-      return "Google 云端硬盘请求过于频繁，请稍后再试".to_string();
+      return "Google 账号同步请求过于频繁，请稍后再试".to_string();
     }
     if (500..600).contains(&status) {
-      return format!("Google 云端硬盘服务暂时异常（HTTP {status}），请稍后再试");
+      return format!("Google 服务暂时异常（HTTP {status}），请稍后再试");
     }
     if message.is_empty() {
-      format!("Google 云端硬盘请求失败（HTTP {status}）")
+      format!("Google 账号同步请求失败（HTTP {status}）")
     } else {
       format!(
-        "Google 云端硬盘请求失败（HTTP {status}）：{}",
+        "Google 账号同步请求失败（HTTP {status}）：{}",
         clip(message, 160)
       )
     }
@@ -545,13 +806,13 @@ mod imp {
         ("fields", "files(id,name,size,modifiedTime)"),
       ],
     )
-    .map_err(|_| "Google 云端硬盘地址无效".to_string())?;
+    .map_err(|_| "Google 账号同步地址无效".to_string())?;
     let reply = drive_send(ep, cfg, "GET", url.as_str(), Vec::new(), None).await?;
     if !(200..300).contains(&reply.status) {
       return Err(drive_error(reply.status, &reply.body));
     }
     let list: DriveFileList = serde_json::from_str(&reply.body)
-      .map_err(|_| "解析 Google 云端硬盘文件列表失败".to_string())?;
+      .map_err(|_| "解析 Google 账号同步资料列表失败".to_string())?;
     Ok(list.files.into_iter().next())
   }
 
@@ -560,7 +821,7 @@ mod imp {
       &format!("{}/about", ep.api),
       &[("fields", "user(displayName,emailAddress)")],
     )
-    .map_err(|_| "Google 云端硬盘地址无效".to_string())?;
+    .map_err(|_| "Google 账号同步地址无效".to_string())?;
     let reply = drive_send(ep, cfg, "GET", url.as_str(), Vec::new(), None).await?;
     if !(200..300).contains(&reply.status) {
       return Err(drive_error(reply.status, &reply.body));
@@ -594,9 +855,9 @@ mod imp {
       format!("（{account}）")
     };
     let message = if file_exists {
-      format!("Google 云端硬盘连接成功{who}，已检测到云端加密备份")
+      format!("Google 账号连接成功{who}，已有同步资料")
     } else {
-      format!("Google 云端硬盘连接成功{who}，云端尚无备份，可点击上传创建")
+      format!("Google 账号连接成功{who}，尚无同步资料，点击「立即同步」即可建立")
     };
     Ok(CloudSyncTestResult {
       ok: true,
@@ -617,7 +878,7 @@ mod imp {
     validate_config(cfg)?;
     let filename = normalize_filename(cfg.filename.as_deref())?;
     if encrypted_json.len() > MAX_SYNC_BODY_BYTES {
-      return Err("Google 云端硬盘备份体积超出限制".to_string());
+      return Err("Google 账号里的同步资料体积超出限制".to_string());
     }
     let existing = find_backup_file(ep, cfg, &filename).await?;
     let (method, start_url, metadata) = match existing {
@@ -659,7 +920,7 @@ mod imp {
     let session_url = start
       .location
       .filter(|u| is_trusted_session_url(ep, u))
-      .ok_or_else(|| "Google 云端硬盘未返回可用的上传地址".to_string())?;
+      .ok_or_else(|| "Google 未返回可用的上传地址".to_string())?;
     let done = drive_send(
       ep,
       cfg,
@@ -684,7 +945,7 @@ mod imp {
     let file = find_backup_file(ep, cfg, &filename)
       .await?
       .ok_or_else(|| {
-        "Google 云端硬盘尚无备份文件，请先在源设备点击「加密上传到云端」".to_string()
+        "Google 账号里尚无同步资料，请先在已有资料的电脑登录同一个 Google 账号".to_string()
       })?;
     if file
       .size
@@ -692,7 +953,7 @@ mod imp {
       .and_then(|s| s.parse::<u64>().ok())
       .is_some_and(|n| n > MAX_SYNC_BODY_BYTES as u64)
     {
-      return Err("Google 云端硬盘备份体积超出限制".to_string());
+      return Err("Google 账号里的同步资料体积超出限制".to_string());
     }
     let url = format!("{}/files/{}?alt=media", ep.api, safe_file_id(&file.id)?);
     let reply = drive_send(ep, cfg, "GET", &url, Vec::new(), None).await?;
@@ -701,12 +962,200 @@ mod imp {
     }
     let text = reply.body.trim();
     if text.is_empty() {
-      return Err("Google 云端硬盘尚无备份内容，请先在源设备点击「加密上传到云端」".to_string());
+      return Err("Google 账号里尚无同步内容，请先在已有资料的电脑登录同一个 Google 账号".to_string());
     }
     if text.len() > MAX_SYNC_BODY_BYTES {
-      return Err("Google 云端硬盘备份体积超出限制".to_string());
+      return Err("Google 账号里的同步资料体积超出限制".to_string());
     }
     Ok(text.to_string())
+  }
+
+  const ACCOUNT_KEY_FILENAME: &str = "bandi-account-key.json";
+  const ACCOUNT_KEY_ERROR: &str = "Google 账号里的同步密钥资料无法读取，请到进阶设置重新选择加密方式";
+
+  fn is_valid_auto_key(key: &str) -> bool {
+    key.starts_with(AUTO_KEY_PREFIX)
+      && key.len() >= AUTO_KEY_PREFIX.len() + 32
+      && key.len() <= 128
+      && key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'-')
+  }
+
+  async fn upload_named_file(
+    ep: &Endpoints,
+    cfg: &CloudSyncRequestConfig,
+    filename: &str,
+    content: &str,
+  ) -> Result<(), String> {
+    let mut named_cfg = cfg.clone();
+    named_cfg.filename = Some(filename.to_string());
+    upload_bundle(ep, &named_cfg, content.to_string()).await?;
+    Ok(())
+  }
+
+  async fn download_named_file(
+    ep: &Endpoints,
+    cfg: &CloudSyncRequestConfig,
+    filename: &str,
+  ) -> Result<Option<String>, String> {
+    let file = find_backup_file(ep, cfg, filename).await?;
+    let Some(file) = file else {
+      return Ok(None);
+    };
+    let url = format!("{}/files/{}?alt=media", ep.api, safe_file_id(&file.id)?);
+    let reply = drive_send(ep, cfg, "GET", &url, Vec::new(), None).await?;
+    if !(200..300).contains(&reply.status) {
+      return Err(drive_error(reply.status, &reply.body));
+    }
+    Ok(Some(reply.body))
+  }
+
+  pub(super) async fn read_account_key(
+    ep: &Endpoints,
+    cfg: &CloudSyncRequestConfig,
+  ) -> Result<AccountKeyState, String> {
+    validate_config(cfg)?;
+    let Some(text) = download_named_file(ep, cfg, ACCOUNT_KEY_FILENAME).await? else {
+      return Ok(AccountKeyState::Missing);
+    };
+    if text.len() > 4096 {
+      return Err(ACCOUNT_KEY_ERROR.to_string());
+    }
+    let parsed: serde_json::Value =
+      serde_json::from_str(&text).map_err(|_| ACCOUNT_KEY_ERROR.to_string())?;
+    if parsed.get("v").and_then(|value| value.as_i64()) != Some(1) {
+      return Err(ACCOUNT_KEY_ERROR.to_string());
+    }
+    match parsed.get("mode").and_then(|value| value.as_str()) {
+      Some("custom") => Ok(AccountKeyState::Custom),
+      Some("auto") => {
+        let key = parsed
+          .get("key")
+          .and_then(|value| value.as_str())
+          .filter(|key| is_valid_auto_key(key))
+          .ok_or_else(|| ACCOUNT_KEY_ERROR.to_string())?;
+        Ok(AccountKeyState::Auto(key.to_string()))
+      }
+      _ => Err(ACCOUNT_KEY_ERROR.to_string()),
+    }
+  }
+
+  pub(super) async fn write_account_key(
+    ep: &Endpoints,
+    cfg: &CloudSyncRequestConfig,
+    state: &AccountKeyState,
+  ) -> Result<(), String> {
+    validate_config(cfg)?;
+    let content = match state {
+      AccountKeyState::Missing => return Err("同步密钥状态无效".to_string()),
+      AccountKeyState::Custom => serde_json::json!({ "v": 1, "mode": "custom" }).to_string(),
+      AccountKeyState::Auto(key) => {
+        if !is_valid_auto_key(key) {
+          return Err(ACCOUNT_KEY_ERROR.to_string());
+        }
+        serde_json::json!({ "v": 1, "mode": "auto", "key": key }).to_string()
+      }
+    };
+    upload_named_file(ep, cfg, ACCOUNT_KEY_FILENAME, &content).await
+  }
+
+  pub(super) async fn backup_exists(
+    ep: &Endpoints,
+    cfg: &CloudSyncRequestConfig,
+  ) -> Result<bool, String> {
+    validate_config(cfg)?;
+    let filename = normalize_filename(cfg.filename.as_deref())?;
+    Ok(find_backup_file(ep, cfg, &filename).await?.is_some())
+  }
+
+  pub(super) async fn resolve_account_key(
+    ep: &Endpoints,
+    cfg: &CloudSyncRequestConfig,
+    local_passphrase: &str,
+  ) -> Result<super::ResolvedAccountKey, String> {
+    let key = read_account_key(ep, cfg).await?;
+    match super::plan_account_key(&key, local_passphrase) {
+      super::AccountKeyPlan::Use {
+        passphrase,
+        changed,
+        key_to_write,
+      } => {
+        if let Some(state) = &key_to_write {
+          write_account_key(ep, cfg, state).await?;
+        }
+        Ok(super::ResolvedAccountKey { passphrase, changed })
+      }
+      super::AccountKeyPlan::NeedsPassphrase => {
+        Err(super::ACCOUNT_NEEDS_PASSPHRASE.to_string())
+      }
+      super::AccountKeyPlan::NotReady => Err(super::ACCOUNT_NOT_READY.to_string()),
+    }
+  }
+
+  pub(super) async fn connect_account<D: super::AccountData>(
+    ep: &Endpoints,
+    cfg: &CloudSyncRequestConfig,
+    local_passphrase: &str,
+    typed_passphrase: Option<&str>,
+    data: &D,
+  ) -> Result<super::ConnectOutcome<D::Summary>, String> {
+    let key_state = read_account_key(ep, cfg).await?;
+    let exists = backup_exists(ep, cfg).await?;
+    let fresh_key = super::generate_account_key();
+    let plan = super::plan_account_connect(
+      &key_state,
+      exists,
+      local_passphrase,
+      typed_passphrase,
+      &fresh_key,
+    );
+    match plan {
+      super::ConnectPlan::NeedsPassphrase => Ok(super::ConnectOutcome::NeedsPassphrase),
+      super::ConnectPlan::Restore {
+        passphrase,
+        key_to_write,
+      } => {
+        let summary = match data.pull(&passphrase).await? {
+          Some(summary) => summary,
+          None => {
+            if typed_passphrase
+              .map(str::trim)
+              .filter(|value| !value.is_empty())
+              .is_some()
+            {
+              return Err(super::WRONG_TYPED_PASSPHRASE.to_string());
+            }
+            if super::is_auto_key(&passphrase) {
+              return Err(super::ACCOUNT_DATA_UNREADABLE.to_string());
+            }
+            return Ok(super::ConnectOutcome::NeedsPassphrase);
+          }
+        };
+        if let Some(state) = &key_to_write {
+          write_account_key(ep, cfg, state).await?;
+        }
+        let account_count = data.push(&passphrase).await?;
+        Ok(super::ConnectOutcome::Restored {
+          passphrase,
+          summary,
+          account_count,
+        })
+      }
+      super::ConnectPlan::Create {
+        passphrase,
+        key_to_write,
+      } => {
+        if let Some(state) = &key_to_write {
+          write_account_key(ep, cfg, state).await?;
+        }
+        let account_count = data.push(&passphrase).await?;
+        Ok(super::ConnectOutcome::Created {
+          passphrase,
+          account_count,
+        })
+      }
+    }
   }
 
   /// Drive 的檔案 ID 只會有英數字、底線和連字號；其他內容一律不放進網址。
@@ -718,7 +1167,7 @@ mod imp {
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     {
-      return Err("Google 云端硬盘返回的文件 ID 无效".to_string());
+      return Err("Google 返回的文件 ID 无效".to_string());
     }
     Ok(id)
   }
@@ -1503,7 +1952,7 @@ mod imp {
       let first = test_connection(&ep, &cfg).await.unwrap();
       assert!(first.ok && !first.file_exists);
       assert!(first.message.contains("tester@example.com"));
-      assert!(first.message.contains("尚无备份"));
+      assert!(first.message.contains("尚无同步资料"));
       let missing = download_bundle(&ep, &cfg).await.unwrap_err();
       assert!(missing.contains("尚无"), "{missing}");
 
@@ -1799,6 +2248,935 @@ mod imp {
       assert!(drive_error(502, "").contains("HTTP 502"));
       assert_eq!(clip("a\nb", 10), "a b");
       assert_eq!(clip("abcdef", 3), "abc…");
+    }
+
+    use super::super::{generate_account_key, is_auto_key, plan_account_connect, ConnectPlan};
+
+    #[tokio::test]
+    async fn account_key_roundtrip_and_backup_exists() {
+      let (ep, shared) = start_mock().await;
+      let cfg = config("rt-1");
+      assert_eq!(
+        read_account_key(&ep, &cfg).await.unwrap(),
+        AccountKeyState::Missing
+      );
+      assert!(!backup_exists(&ep, &cfg).await.unwrap());
+
+      let key = generate_account_key();
+      write_account_key(&ep, &cfg, &AccountKeyState::Auto(key.clone()))
+        .await
+        .unwrap();
+      assert_eq!(
+        read_account_key(&ep, &cfg).await.unwrap(),
+        AccountKeyState::Auto(key.clone())
+      );
+      assert!(!backup_exists(&ep, &cfg).await.unwrap());
+
+      write_account_key(&ep, &cfg, &AccountKeyState::Custom)
+        .await
+        .unwrap();
+      assert_eq!(
+        read_account_key(&ep, &cfg).await.unwrap(),
+        AccountKeyState::Custom
+      );
+      {
+        let st = shared.lock().unwrap();
+        assert_eq!(st.files.len(), 1);
+        assert_eq!(
+          st.files
+            .iter()
+            .filter(|(_, name, _)| name.as_str() == "bandi-account-key.json")
+            .count(),
+          1
+        );
+      }
+
+      upload_bundle(&ep, &cfg, "ENCRYPTED-1".to_string()).await.unwrap();
+      assert!(backup_exists(&ep, &cfg).await.unwrap());
+      assert_eq!(
+        read_account_key(&ep, &cfg).await.unwrap(),
+        AccountKeyState::Custom
+      );
+      assert_eq!(download_bundle(&ep, &cfg).await.unwrap(), "ENCRYPTED-1");
+      {
+        let st = shared.lock().unwrap();
+        assert_eq!(st.files.len(), 2);
+        assert!(st.files.iter().any(|(_, name, content)| {
+          name.as_str() == "maam-sync.maam" && content.as_str() == "ENCRYPTED-1"
+        }));
+        assert!(st
+          .files
+          .iter()
+          .any(|(_, name, _)| name.as_str() == "bandi-account-key.json"));
+      }
+
+      let mut other = config("rt-1");
+      other.filename = Some("other.maam".to_string());
+      assert!(!backup_exists(&ep, &other).await.unwrap());
+
+      let key2 = generate_account_key();
+      write_account_key(&ep, &cfg, &AccountKeyState::Auto(key2.clone()))
+        .await
+        .unwrap();
+      assert_eq!(
+        read_account_key(&ep, &cfg).await.unwrap(),
+        AccountKeyState::Auto(key2)
+      );
+      assert_eq!(download_bundle(&ep, &cfg).await.unwrap(), "ENCRYPTED-1");
+      assert_eq!(
+        shared
+          .lock()
+          .unwrap()
+          .files
+          .iter()
+          .filter(|(_, name, _)| name.as_str() == "bandi-account-key.json")
+          .count(),
+        1
+      );
+    }
+
+    #[tokio::test]
+    async fn account_key_unreadable_content() {
+      let (ep, shared) = start_mock().await;
+      let cfg = config("rt-1");
+      shared.lock().unwrap().files.push((
+        "file-key-1".to_string(),
+        "bandi-account-key.json".to_string(),
+        "not json".to_string(),
+      ));
+      let err = read_account_key(&ep, &cfg).await.unwrap_err();
+      assert_eq!(
+        err,
+        "Google 账号里的同步密钥资料无法读取，请到进阶设置重新选择加密方式"
+      );
+    }
+
+    #[test]
+    fn plan_reuses_local_auto_key_when_key_file_is_gone() {
+      let local = "bandi-key-v1:local-auto-key-kept-on-this-computer";
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Missing, true, local, None, "bandi-key-v1:fresh"),
+        ConnectPlan::Restore {
+          passphrase: local.to_string(),
+          key_to_write: Some(AccountKeyState::Auto(local.to_string())),
+        }
+      );
+      // Nothing in the account at all: start over with a fresh key, whatever is stored locally.
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Missing, false, local, None, "bandi-key-v1:fresh"),
+        ConnectPlan::Create {
+          passphrase: "bandi-key-v1:fresh".to_string(),
+          key_to_write: Some(AccountKeyState::Auto("bandi-key-v1:fresh".to_string())),
+        }
+      );
+    }
+
+    #[tokio::test]
+    async fn account_key_file_rejects_weak_or_oversized_content() {
+      let (ep, shared) = start_mock().await;
+      let cfg = config("rt-1");
+      // a key with nothing after the prefix is not a key
+      let weak = AccountKeyState::Auto("bandi-key-v1:".to_string());
+      assert!(write_account_key(&ep, &cfg, &weak).await.is_err());
+      assert!(shared.lock().unwrap().files.is_empty());
+      shared.lock().unwrap().files.push((
+        "file-key-2".to_string(),
+        "bandi-account-key.json".to_string(),
+        r#"{"v":1,"mode":"auto","key":"bandi-key-v1:short"}"#.to_string(),
+      ));
+      assert!(read_account_key(&ep, &cfg).await.is_err());
+      shared.lock().unwrap().files[0].2 = format!("{{\"v\":1,\"mode\":\"custom\",\"pad\":\"{}\"}}", "x".repeat(5000));
+      assert!(read_account_key(&ep, &cfg).await.is_err());
+      shared.lock().unwrap().files[0].2 = String::new();
+      assert!(read_account_key(&ep, &cfg).await.is_err());
+    }
+
+    #[test]
+    fn plan_account_key_rows() {
+      let account_key = "bandi-key-v1:account-key-0123456789abcdefghijklmnop".to_string();
+      let local_auto = "bandi-key-v1:local-account-key-0123456789abcdefghij".to_string();
+      // Row 1: Auto(k) -> use k, changed when different from local.
+      assert_eq!(
+        crate::google_drive_sync::plan_account_key(
+          &AccountKeyState::Auto(account_key.clone()),
+          &local_auto
+        ),
+        crate::google_drive_sync::AccountKeyPlan::Use {
+          passphrase: account_key.clone(),
+          changed: true,
+          key_to_write: None,
+        }
+      );
+      assert_eq!(
+        crate::google_drive_sync::plan_account_key(
+          &AccountKeyState::Auto(account_key.clone()),
+          &account_key
+        ),
+        crate::google_drive_sync::AccountKeyPlan::Use {
+          passphrase: account_key.clone(),
+          changed: false,
+          key_to_write: None,
+        }
+      );
+      // Row 2: Custom + local custom -> use local.
+      assert_eq!(
+        crate::google_drive_sync::plan_account_key(&AccountKeyState::Custom, "my own pass"),
+        crate::google_drive_sync::AccountKeyPlan::Use {
+          passphrase: "my own pass".to_string(),
+          changed: false,
+          key_to_write: None,
+        }
+      );
+      // Row 3: Custom + local auto / empty -> NeedsPassphrase.
+      assert_eq!(
+        crate::google_drive_sync::plan_account_key(&AccountKeyState::Custom, &local_auto),
+        crate::google_drive_sync::AccountKeyPlan::NeedsPassphrase
+      );
+      assert_eq!(
+        crate::google_drive_sync::plan_account_key(&AccountKeyState::Custom, ""),
+        crate::google_drive_sync::AccountKeyPlan::NeedsPassphrase
+      );
+      // Row 4: Missing + local auto -> use local and write it back.
+      assert_eq!(
+        crate::google_drive_sync::plan_account_key(&AccountKeyState::Missing, &local_auto),
+        crate::google_drive_sync::AccountKeyPlan::Use {
+          passphrase: local_auto.clone(),
+          changed: false,
+          key_to_write: Some(AccountKeyState::Auto(local_auto.clone())),
+        }
+      );
+      // Row 5: Missing + local custom -> use local and write Custom marker.
+      assert_eq!(
+        crate::google_drive_sync::plan_account_key(&AccountKeyState::Missing, "my own pass"),
+        crate::google_drive_sync::AccountKeyPlan::Use {
+          passphrase: "my own pass".to_string(),
+          changed: false,
+          key_to_write: Some(AccountKeyState::Custom),
+        }
+      );
+      // Row 6: Missing + empty local -> NotReady.
+      assert_eq!(
+        crate::google_drive_sync::plan_account_key(&AccountKeyState::Missing, ""),
+        crate::google_drive_sync::AccountKeyPlan::NotReady
+      );
+      assert_eq!(
+        crate::google_drive_sync::plan_account_key(&AccountKeyState::Missing, "  "),
+        crate::google_drive_sync::AccountKeyPlan::NotReady
+      );
+    }
+
+    #[tokio::test]
+    async fn resolve_account_key_follows_the_key_file() {
+      let local_auto = "bandi-key-v1:account-key-0123456789abcdefghijklmnop".to_string();
+      let other_auto = "bandi-key-v1:other-account-key-0123456789abcdefghij".to_string();
+
+      // (a) Empty account + local auto: returns it and writes the key file back.
+      {
+        let (ep, shared) = start_mock().await;
+        let cfg = config("rt-1");
+        let resolved = resolve_account_key(&ep, &cfg, &local_auto).await.unwrap();
+        assert_eq!(resolved.passphrase, local_auto);
+        assert!(!resolved.changed);
+        let files = shared.lock().unwrap().files.clone();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].1, "bandi-account-key.json");
+        let parsed: serde_json::Value = serde_json::from_str(&files[0].2).unwrap();
+        assert_eq!(parsed.get("mode").and_then(|v| v.as_str()), Some("auto"));
+        assert_eq!(
+          parsed.get("key").and_then(|v| v.as_str()),
+          Some(local_auto.as_str())
+        );
+      }
+
+      // (b) Key file holds another auto key: returns that key, file unchanged.
+      {
+        let (ep, shared) = start_mock().await;
+        let cfg = config("rt-1");
+        let content =
+          serde_json::json!({ "v": 1, "mode": "auto", "key": other_auto.clone() }).to_string();
+        shared.lock().unwrap().files.push((
+          "file-key-1".to_string(),
+          "bandi-account-key.json".to_string(),
+          content.clone(),
+        ));
+        let resolved = resolve_account_key(&ep, &cfg, &local_auto).await.unwrap();
+        assert_eq!(resolved.passphrase, other_auto);
+        assert!(resolved.changed);
+        let files = shared.lock().unwrap().files.clone();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].2, content);
+      }
+
+      // (c) Custom key file + local auto: needs passphrase.
+      {
+        let (ep, shared) = start_mock().await;
+        let cfg = config("rt-1");
+        shared.lock().unwrap().files.push((
+          "file-key-1".to_string(),
+          "bandi-account-key.json".to_string(),
+          r#"{"v":1,"mode":"custom"}"#.to_string(),
+        ));
+        let err = resolve_account_key(&ep, &cfg, &local_auto).await.unwrap_err();
+        assert_eq!(err, crate::google_drive_sync::ACCOUNT_NEEDS_PASSPHRASE);
+      }
+
+      // (d) Custom key file + local custom: use local.
+      {
+        let (ep, shared) = start_mock().await;
+        let cfg = config("rt-1");
+        shared.lock().unwrap().files.push((
+          "file-key-1".to_string(),
+          "bandi-account-key.json".to_string(),
+          r#"{"v":1,"mode":"custom"}"#.to_string(),
+        ));
+        let resolved = resolve_account_key(&ep, &cfg, "my own pass").await.unwrap();
+        assert_eq!(resolved.passphrase, "my own pass");
+        assert!(!resolved.changed);
+      }
+
+      // (e) Empty account + empty local: not ready, no file created.
+      {
+        let (ep, shared) = start_mock().await;
+        let cfg = config("rt-1");
+        let err = resolve_account_key(&ep, &cfg, "").await.unwrap_err();
+        assert_eq!(err, crate::google_drive_sync::ACCOUNT_NOT_READY);
+        assert!(shared.lock().unwrap().files.is_empty());
+      }
+
+      // (f) Empty account + local custom: returns it and writes custom marker.
+      {
+        let (ep, shared) = start_mock().await;
+        let cfg = config("rt-1");
+        let resolved = resolve_account_key(&ep, &cfg, "my own pass").await.unwrap();
+        assert_eq!(resolved.passphrase, "my own pass");
+        assert!(!resolved.changed);
+        let files = shared.lock().unwrap().files.clone();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].1, "bandi-account-key.json");
+        let parsed: serde_json::Value = serde_json::from_str(&files[0].2).unwrap();
+        assert_eq!(parsed.get("mode").and_then(|v| v.as_str()), Some("custom"));
+      }
+    }
+
+    #[test]
+    fn wrong_passphrase_error_text_matches_sync_bundle() {
+      use base64::Engine;
+      let envelope = crate::sync_bundle::EncryptedSyncEnvelope {
+        magic: crate::sync_bundle::SYNC_BUNDLE_MAGIC.to_string(),
+        version: crate::sync_bundle::SYNC_BUNDLE_VERSION,
+        kdf: "pbkdf2-sha256".to_string(),
+        iterations: 10_000,
+        cipher: "aes-256-gcm".to_string(),
+        salt_b64: base64::engine::general_purpose::STANDARD.encode(vec![7u8; 16]),
+        nonce_b64: base64::engine::general_purpose::STANDARD.encode(vec![9u8; 12]),
+        ciphertext_b64: base64::engine::general_purpose::STANDARD.encode(vec![42u8; 48]),
+        created_at_ms: 1_700_000_000_000,
+        source_platform: "test".to_string(),
+        account_count: 0,
+      };
+      let json = serde_json::to_string(&envelope).unwrap();
+      let err = crate::sync_bundle::decrypt_sync_bundle(&json, "some-pass").unwrap_err();
+      assert!(crate::google_drive_sync::is_wrong_passphrase_error(&err));
+    }
+
+    use super::super::AccountData as _;
+
+    /// One simulated computer: its own data set, talking to the mock Google account.
+    struct TestComputer {
+      ep: Endpoints,
+      cfg: CloudSyncRequestConfig,
+      items: Mutex<std::collections::BTreeSet<String>>,
+      fail_push: Mutex<bool>,
+    }
+
+    impl super::super::AccountData for TestComputer {
+      type Summary = usize;
+
+      async fn pull(&self, passphrase: &str) -> Result<Option<Self::Summary>, String> {
+        let text = super::download_bundle(&self.ep, &self.cfg).await?;
+        let mut parts = text.splitn(2, '\n');
+        let first = parts.next().unwrap_or("");
+        if first != passphrase {
+          return Ok(None);
+        }
+        let rest = parts.next().unwrap_or("");
+        let mut count = 0usize;
+        if !rest.is_empty() {
+          let mut items = self.items.lock().unwrap();
+          for item in rest.split(',') {
+            if !item.is_empty() {
+              items.insert(item.to_string());
+              count += 1;
+            }
+          }
+        }
+        Ok(Some(count))
+      }
+
+      async fn push(&self, passphrase: &str) -> Result<usize, String> {
+        {
+          let mut fail_push = self.fail_push.lock().unwrap();
+          if *fail_push {
+            *fail_push = false;
+            return Err("simulated upload failure".to_string());
+          }
+        }
+        let (text, count) = {
+          let items = self.items.lock().unwrap();
+          let joined = items.iter().cloned().collect::<Vec<_>>().join(",");
+          (format!("{passphrase}\n{joined}"), items.len())
+        };
+        super::upload_bundle(&self.ep, &self.cfg, text).await?;
+        Ok(count)
+      }
+    }
+
+    fn item_set(items: &[&str]) -> std::collections::BTreeSet<String> {
+      items.iter().map(|item| item.to_string()).collect()
+    }
+
+    fn test_computer(
+      ep: &Endpoints,
+      cfg: &CloudSyncRequestConfig,
+      items: &[&str],
+    ) -> TestComputer {
+      TestComputer {
+        ep: ep.clone(),
+        cfg: cfg.clone(),
+        items: Mutex::new(item_set(items)),
+        fail_push: Mutex::new(false),
+      }
+    }
+
+    fn computer_items(computer: &TestComputer) -> std::collections::BTreeSet<String> {
+      computer.items.lock().unwrap().clone()
+    }
+
+    fn mock_files(shared: &Shared) -> Vec<(String, String, String)> {
+      shared.lock().unwrap().files.clone()
+    }
+
+    async fn backup_item_set(
+      ep: &Endpoints,
+      cfg: &CloudSyncRequestConfig,
+    ) -> std::collections::BTreeSet<String> {
+      let text = super::download_bundle(ep, cfg).await.unwrap();
+      let rest = text.splitn(2, '\n').nth(1).unwrap_or("");
+      if rest.is_empty() {
+        std::collections::BTreeSet::new()
+      } else {
+        rest
+          .split(',')
+          .filter(|item| !item.is_empty())
+          .map(|item| item.to_string())
+          .collect()
+      }
+    }
+
+    #[tokio::test]
+    async fn two_computers_follow_one_google_account() {
+      let (ep, _shared) = start_mock().await;
+      let cfg = config("rt-1");
+      let computer_a = test_computer(&ep, &cfg, &["a1", "a2"]);
+      let mut stored_a = String::new();
+      let outcome = super::connect_account(&ep, &cfg, &stored_a, None, &computer_a)
+        .await
+        .unwrap();
+      let passphrase = match outcome {
+        super::super::ConnectOutcome::Created {
+          passphrase,
+          account_count,
+        } => {
+          assert_eq!(account_count, 2);
+          passphrase
+        }
+        other => panic!("unexpected outcome: {:?}", other),
+      };
+      assert!(super::super::is_auto_key(&passphrase));
+      stored_a = passphrase;
+      assert_eq!(
+        super::read_account_key(&ep, &cfg).await.unwrap(),
+        super::super::AccountKeyState::Auto(stored_a.clone())
+      );
+      assert!(super::backup_exists(&ep, &cfg).await.unwrap());
+      assert_eq!(backup_item_set(&ep, &cfg).await, item_set(&["a1", "a2"]));
+
+      let computer_b = test_computer(&ep, &cfg, &["b1"]);
+      let mut stored_b = String::new();
+      let outcome = super::connect_account(&ep, &cfg, &stored_b, None, &computer_b)
+        .await
+        .unwrap();
+      let passphrase = match outcome {
+        super::super::ConnectOutcome::Restored {
+          passphrase,
+          summary,
+          account_count,
+        } => {
+          assert_eq!(summary, 2);
+          assert_eq!(account_count, 3);
+          passphrase
+        }
+        other => panic!("unexpected outcome: {:?}", other),
+      };
+      assert_eq!(passphrase, stored_a);
+      stored_b = passphrase;
+      assert_eq!(computer_items(&computer_b), item_set(&["a1", "a2", "b1"]));
+      assert_eq!(
+        backup_item_set(&ep, &cfg).await,
+        item_set(&["a1", "a2", "b1"])
+      );
+
+      let outcome = super::connect_account(&ep, &cfg, &stored_a, None, &computer_a)
+        .await
+        .unwrap();
+      match outcome {
+        super::super::ConnectOutcome::Restored {
+          passphrase,
+          summary,
+          account_count,
+        } => {
+          assert_eq!(passphrase, stored_a);
+          assert_eq!(summary, 3);
+          assert_eq!(account_count, 3);
+        }
+        other => panic!("unexpected outcome: {:?}", other),
+      }
+      assert_eq!(computer_items(&computer_a), item_set(&["a1", "a2", "b1"]));
+      let _ = stored_b;
+    }
+
+    #[tokio::test]
+    async fn custom_passphrase_account_asks_once() {
+      let (ep, shared) = start_mock().await;
+      let cfg = config("rt-1");
+      super::write_account_key(&ep, &cfg, &super::super::AccountKeyState::Custom)
+        .await
+        .unwrap();
+      let preparer = test_computer(&ep, &cfg, &["seed1"]);
+      preparer.push("my own pass").await.unwrap();
+      let files_before = mock_files(&shared);
+
+      let computer = test_computer(&ep, &cfg, &["n1"]);
+      let stored = String::new();
+      let outcome = super::connect_account(&ep, &cfg, &stored, None, &computer)
+        .await
+        .unwrap();
+      assert_eq!(outcome, super::super::ConnectOutcome::NeedsPassphrase);
+      assert_eq!(mock_files(&shared), files_before);
+
+      let outcome =
+        super::connect_account(&ep, &cfg, &stored, Some("wrong pass"), &computer).await;
+      assert_eq!(
+        outcome.unwrap_err(),
+        super::super::WRONG_TYPED_PASSPHRASE.to_string()
+      );
+      assert_eq!(mock_files(&shared), files_before);
+
+      let outcome = super::connect_account(
+        &ep,
+        &cfg,
+        &stored,
+        Some("my own pass"),
+        &computer,
+      )
+      .await
+      .unwrap();
+      match outcome {
+        super::super::ConnectOutcome::Restored { passphrase, .. } => {
+          assert_eq!(passphrase, "my own pass");
+        }
+        other => panic!("unexpected outcome: {:?}", other),
+      }
+      assert_eq!(computer_items(&computer), item_set(&["n1", "seed1"]));
+    }
+
+    #[tokio::test]
+    async fn stale_local_custom_passphrase_asks_again() {
+      let (ep, shared) = start_mock().await;
+      let cfg = config("rt-1");
+      super::write_account_key(&ep, &cfg, &super::super::AccountKeyState::Custom)
+        .await
+        .unwrap();
+      let preparer = test_computer(&ep, &cfg, &["seed1"]);
+      preparer.push("new pass").await.unwrap();
+      let files_before = mock_files(&shared);
+
+      let computer = test_computer(&ep, &cfg, &["n1"]);
+      let stored = "old pass".to_string();
+      let outcome = super::connect_account(&ep, &cfg, &stored, None, &computer)
+        .await
+        .unwrap();
+      assert_eq!(outcome, super::super::ConnectOutcome::NeedsPassphrase);
+      assert_eq!(mock_files(&shared), files_before);
+    }
+
+    #[tokio::test]
+    async fn unreadable_data_under_account_key_is_reported_not_overwritten() {
+      let (ep, shared) = start_mock().await;
+      let cfg = config("rt-1");
+      let key = super::super::generate_account_key();
+      super::write_account_key(
+        &ep,
+        &cfg,
+        &super::super::AccountKeyState::Auto(key.clone()),
+      )
+      .await
+      .unwrap();
+      let preparer = test_computer(&ep, &cfg, &["seed1"]);
+      preparer.push("another pass").await.unwrap();
+      let backup_before = super::download_bundle(&ep, &cfg).await.unwrap();
+      let files_before = mock_files(&shared);
+
+      let computer = test_computer(&ep, &cfg, &["n1"]);
+      let stored = String::new();
+      let outcome = super::connect_account(&ep, &cfg, &stored, None, &computer).await;
+      assert_eq!(
+        outcome.unwrap_err(),
+        super::super::ACCOUNT_DATA_UNREADABLE.to_string()
+      );
+      assert_eq!(
+        super::download_bundle(&ep, &cfg).await.unwrap(),
+        backup_before
+      );
+      assert_eq!(mock_files(&shared), files_before);
+    }
+
+    #[tokio::test]
+    async fn missing_key_file_is_restored_from_this_computer() {
+      let (ep, _shared) = start_mock().await;
+      let cfg = config("rt-1");
+      let key = super::super::generate_account_key();
+      let preparer = test_computer(&ep, &cfg, &["s1", "s2"]);
+      preparer.push(&key).await.unwrap();
+      assert_eq!(
+        super::read_account_key(&ep, &cfg).await.unwrap(),
+        super::super::AccountKeyState::Missing
+      );
+
+      let computer = test_computer(&ep, &cfg, &["n1"]);
+      let stored = key.clone();
+      let outcome = super::connect_account(&ep, &cfg, &stored, None, &computer)
+        .await
+        .unwrap();
+      match outcome {
+        super::super::ConnectOutcome::Restored { passphrase, .. } => {
+          assert_eq!(passphrase, key);
+        }
+        other => panic!("unexpected outcome: {:?}", other),
+      }
+      assert_eq!(
+        super::read_account_key(&ep, &cfg).await.unwrap(),
+        super::super::AccountKeyState::Auto(key)
+      );
+      assert_eq!(computer_items(&computer), item_set(&["n1", "s1", "s2"]));
+    }
+
+    #[tokio::test]
+    async fn legacy_backup_without_key_file() {
+      let (ep, _shared) = start_mock().await;
+      let cfg = config("rt-1");
+      let preparer = test_computer(&ep, &cfg, &["old1"]);
+      preparer.push("legacy pass").await.unwrap();
+      assert_eq!(
+        super::read_account_key(&ep, &cfg).await.unwrap(),
+        super::super::AccountKeyState::Missing
+      );
+
+      let computer = test_computer(&ep, &cfg, &["n1"]);
+      let stored = String::new();
+      let outcome = super::connect_account(&ep, &cfg, &stored, None, &computer)
+        .await
+        .unwrap();
+      assert_eq!(outcome, super::super::ConnectOutcome::NeedsPassphrase);
+
+      let outcome = super::connect_account(
+        &ep,
+        &cfg,
+        &stored,
+        Some("legacy pass"),
+        &computer,
+      )
+      .await
+      .unwrap();
+      match outcome {
+        super::super::ConnectOutcome::Restored { passphrase, .. } => {
+          assert_eq!(passphrase, "legacy pass");
+        }
+        other => panic!("unexpected outcome: {:?}", other),
+      }
+      assert_eq!(
+        super::read_account_key(&ep, &cfg).await.unwrap(),
+        super::super::AccountKeyState::Custom
+      );
+      assert_eq!(computer_items(&computer), item_set(&["n1", "old1"]));
+    }
+
+    #[tokio::test]
+    async fn create_is_retried_with_the_same_key() {
+      let (ep, _shared) = start_mock().await;
+      let cfg = config("rt-1");
+      let computer = test_computer(&ep, &cfg, &["a1"]);
+      *computer.fail_push.lock().unwrap() = true;
+      let stored = String::new();
+      let outcome = super::connect_account(&ep, &cfg, &stored, None, &computer).await;
+      assert_eq!(
+        outcome.unwrap_err(),
+        "simulated upload failure".to_string()
+      );
+      let key = match super::read_account_key(&ep, &cfg).await.unwrap() {
+        super::super::AccountKeyState::Auto(key) => key,
+        other => panic!("unexpected key state: {:?}", other),
+      };
+      assert!(super::super::is_auto_key(&key));
+      assert!(!super::backup_exists(&ep, &cfg).await.unwrap());
+
+      let outcome = super::connect_account(&ep, &cfg, &stored, None, &computer)
+        .await
+        .unwrap();
+      match outcome {
+        super::super::ConnectOutcome::Created {
+          passphrase,
+          account_count,
+        } => {
+          assert_eq!(passphrase, key);
+          assert_eq!(account_count, 1);
+        }
+        other => panic!("unexpected outcome: {:?}", other),
+      }
+      assert!(super::backup_exists(&ep, &cfg).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn signing_in_to_another_google_account_uses_that_accounts_key() {
+      let (ep1, shared1) = start_mock().await;
+      let cfg1 = config("rt-1");
+      let mut computer = test_computer(&ep1, &cfg1, &["a1"]);
+      let mut stored = String::new();
+      let outcome = super::connect_account(&ep1, &cfg1, &stored, None, &computer)
+        .await
+        .unwrap();
+      let key1 = match outcome {
+        super::super::ConnectOutcome::Created { passphrase, .. } => passphrase,
+        other => panic!("unexpected outcome: {:?}", other),
+      };
+      stored = key1.clone();
+      let files1_before = mock_files(&shared1);
+
+      let (ep2, _shared2) = start_mock().await;
+      // a second mock server is a second Google account (each mock accepts the same test token)
+      let cfg2 = config("rt-1");
+      let other_computer = test_computer(&ep2, &cfg2, &["z1"]);
+      let stored_other = String::new();
+      let outcome =
+        super::connect_account(&ep2, &cfg2, &stored_other, None, &other_computer)
+          .await
+          .unwrap();
+      let key2 = match outcome {
+        super::super::ConnectOutcome::Created { passphrase, .. } => passphrase,
+        other => panic!("unexpected outcome: {:?}", other),
+      };
+      assert!(super::super::is_auto_key(&key2));
+      assert_ne!(key2, key1);
+
+      computer.ep = ep2.clone();
+      computer.cfg = cfg2.clone();
+      let outcome = super::connect_account(&ep2, &cfg2, &stored, None, &computer)
+        .await
+        .unwrap();
+      match outcome {
+        super::super::ConnectOutcome::Restored { passphrase, .. } => {
+          assert_eq!(passphrase, key2);
+        }
+        other => panic!("unexpected outcome: {:?}", other),
+      }
+      assert_eq!(computer_items(&computer), item_set(&["a1", "z1"]));
+      assert_eq!(mock_files(&shared1), files1_before);
+    }
+
+    #[tokio::test]
+    async fn unattended_runs_follow_a_mode_change() {
+      let (ep, _shared) = start_mock().await;
+      let cfg = config("rt-1");
+      let computer_a = test_computer(&ep, &cfg, &["a1"]);
+      let mut stored_a = String::new();
+      let outcome = super::connect_account(&ep, &cfg, &stored_a, None, &computer_a)
+        .await
+        .unwrap();
+      let key = match outcome {
+        super::super::ConnectOutcome::Created { passphrase, .. } => passphrase,
+        other => panic!("unexpected outcome: {:?}", other),
+      };
+      stored_a = key.clone();
+
+      let computer_b = test_computer(&ep, &cfg, &["b1"]);
+      let mut stored_b = String::new();
+      let outcome = super::connect_account(&ep, &cfg, &stored_b, None, &computer_b)
+        .await
+        .unwrap();
+      match outcome {
+        super::super::ConnectOutcome::Restored { passphrase, .. } => {
+          assert_eq!(passphrase, key);
+          stored_b = passphrase;
+        }
+        other => panic!("unexpected outcome: {:?}", other),
+      }
+
+      super::write_account_key(&ep, &cfg, &super::super::AccountKeyState::Custom)
+        .await
+        .unwrap();
+      computer_a.push("my own pass").await.unwrap();
+
+      let outcome = super::resolve_account_key(&ep, &cfg, &stored_b).await;
+      match outcome {
+        Err(err) => {
+          assert_eq!(err, super::super::ACCOUNT_NEEDS_PASSPHRASE.to_string());
+        }
+        Ok(resolved) => {
+          panic!("unexpected resolved key: {:?}", resolved.passphrase);
+        }
+      }
+
+      let key2 = super::super::generate_account_key();
+      super::write_account_key(
+        &ep,
+        &cfg,
+        &super::super::AccountKeyState::Auto(key2.clone()),
+      )
+      .await
+      .unwrap();
+      computer_a.push(&key2).await.unwrap();
+
+      let resolved = super::resolve_account_key(&ep, &cfg, "my own pass")
+        .await
+        .unwrap();
+      assert_eq!(resolved.passphrase, key2);
+      assert!(resolved.changed);
+      let _ = stored_a;
+    }
+
+    #[test]
+    fn generate_account_key_shape() {
+      let first = generate_account_key();
+      let second = generate_account_key();
+      assert!(first.starts_with(AUTO_KEY_PREFIX));
+      assert_eq!(AUTO_KEY_PREFIX.len(), 13);
+      assert_eq!(first.len(), 13 + 43);
+      assert_eq!(second.len(), 13 + 43);
+      assert_ne!(first, second);
+      assert!(is_auto_key(&first));
+      assert!(!is_auto_key("my pass"));
+    }
+
+    #[test]
+    fn plan_account_connect_rows() {
+      let fresh = "bandi-key-v1:fresh-key-for-test".to_string();
+      let auto_key = "bandi-key-v1:auto-key-for-test".to_string();
+      let auto_state = AccountKeyState::Auto(auto_key.clone());
+
+      // 1: typed, backup exists
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Missing, true, "", Some(" typed-pass "), &fresh),
+        ConnectPlan::Restore {
+          passphrase: "typed-pass".to_string(),
+          key_to_write: Some(AccountKeyState::Custom),
+        }
+      );
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Custom, true, "", Some("typed-pass"), &fresh),
+        ConnectPlan::Restore {
+          passphrase: "typed-pass".to_string(),
+          key_to_write: None,
+        }
+      );
+      // 2: typed, no backup
+      assert_eq!(
+        plan_account_connect(&auto_state, false, "", Some("typed-pass"), &fresh),
+        ConnectPlan::Create {
+          passphrase: "typed-pass".to_string(),
+          key_to_write: Some(AccountKeyState::Custom),
+        }
+      );
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Custom, false, "", Some("typed-pass"), &fresh),
+        ConnectPlan::Create {
+          passphrase: "typed-pass".to_string(),
+          key_to_write: None,
+        }
+      );
+      // 3: Auto, backup exists
+      assert_eq!(
+        plan_account_connect(&auto_state, true, "", None, &fresh),
+        ConnectPlan::Restore {
+          passphrase: auto_key.clone(),
+          key_to_write: None,
+        }
+      );
+      // 4: Auto, no backup
+      assert_eq!(
+        plan_account_connect(&auto_state, false, "local-pass", None, &fresh),
+        ConnectPlan::Create {
+          passphrase: auto_key.clone(),
+          key_to_write: None,
+        }
+      );
+      // 5: Custom, local custom, backup exists
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Custom, true, " local-pass ", None, &fresh),
+        ConnectPlan::Restore {
+          passphrase: "local-pass".to_string(),
+          key_to_write: None,
+        }
+      );
+      // 6: Custom, local custom, no backup
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Custom, false, "local-pass", None, &fresh),
+        ConnectPlan::Create {
+          passphrase: "local-pass".to_string(),
+          key_to_write: None,
+        }
+      );
+      // 7: Custom, otherwise
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Custom, true, "", None, &fresh),
+        ConnectPlan::NeedsPassphrase
+      );
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Custom, false, &auto_key, None, &fresh),
+        ConnectPlan::NeedsPassphrase
+      );
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Custom, true, "   ", Some("  "), &fresh),
+        ConnectPlan::NeedsPassphrase
+      );
+      // 8: Missing, backup exists, local custom
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Missing, true, "local-pass", None, &fresh),
+        ConnectPlan::Restore {
+          passphrase: "local-pass".to_string(),
+          key_to_write: Some(AccountKeyState::Custom),
+        }
+      );
+      // 9: Missing, backup exists, otherwise
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Missing, true, "", None, &fresh),
+        ConnectPlan::NeedsPassphrase
+      );
+      // (the case "key file gone but this computer still holds the automatic key" has its own test)
+      // 10: Missing, no backup
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Missing, false, "", None, &fresh),
+        ConnectPlan::Create {
+          passphrase: fresh.clone(),
+          key_to_write: Some(AccountKeyState::Auto(fresh.clone())),
+        }
+      );
+      assert_eq!(
+        plan_account_connect(&AccountKeyState::Missing, false, "local-pass", None, &fresh),
+        ConnectPlan::Create {
+          passphrase: fresh.clone(),
+          key_to_write: Some(AccountKeyState::Auto(fresh.clone())),
+        }
+      );
     }
   }
 }

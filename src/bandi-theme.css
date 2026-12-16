@@ -459,18 +459,18 @@
 :root[data-ui-style="clean"] .sync-section > .modal-hint {
   background: var(--bd-tint); border-radius: 10px; padding: 10px 12px;
 }
-/* Numbered steps, cloud tab only; first badge is primary, later ones ink */
-:root[data-ui-style="clean"] .sync-modal-card[data-sync-tab="webdav"] { counter-reset: bd-sync-step; }
-:root[data-ui-style="clean"] .sync-modal-card[data-sync-tab="webdav"] > div.sync-section { counter-increment: bd-sync-step; }
-:root[data-ui-style="clean"] .sync-modal-card[data-sync-tab="webdav"] .sync-section-title {
+/* Numbered steps, cloud tab only (not the one-button Google account view); first badge is primary, later ones ink */
+:root[data-ui-style="clean"] .sync-modal-card[data-sync-tab="webdav"]:not([data-sync-provider="google_drive"]) { counter-reset: bd-sync-step; }
+:root[data-ui-style="clean"] .sync-modal-card[data-sync-tab="webdav"]:not([data-sync-provider="google_drive"]) > div.sync-section { counter-increment: bd-sync-step; }
+:root[data-ui-style="clean"] .sync-modal-card[data-sync-tab="webdav"]:not([data-sync-provider="google_drive"]) .sync-section-title {
   display: flex; align-items: center;
 }
-:root[data-ui-style="clean"] .sync-modal-card[data-sync-tab="webdav"] .sync-section-title::before {
+:root[data-ui-style="clean"] .sync-modal-card[data-sync-tab="webdav"]:not([data-sync-provider="google_drive"]) .sync-section-title::before {
   content: counter(bd-sync-step); display: inline-flex; align-items: center; justify-content: center;
   flex: 0 0 24px; width: 24px; height: 24px; margin-right: 10px; border-radius: 50%;
   background: var(--primary); color: #fff; font-size: 12.5px; font-weight: 700;
 }
-:root[data-ui-style="clean"] .sync-modal-card[data-sync-tab="webdav"] > div.sync-section ~ div.sync-section .sync-section-title::before {
+:root[data-ui-style="clean"] .sync-modal-card[data-sync-tab="webdav"]:not([data-sync-provider="google_drive"]) > div.sync-section ~ div.sync-section .sync-section-title::before {
   background: var(--bd-ink); color: var(--bd-surface);
 }
 :root[data-ui-style="clean"] .sync-relay-toggle { color: var(--bd-ink); }
@@ -485,6 +485,7 @@
 }
 :root[data-ui-style="clean"] .sync-account-pick-auth { color: var(--bd-ink-3); }
 :root[data-ui-style="clean"] .sync-account-pick-auth.ok { color: var(--bd-ok-ink); }
+:root[data-ui-style="clean"] .sync-section.sync-collapse-box { padding: 4px 6px; }
 :root[data-ui-style="clean"] .sync-collapse-summary { font-weight: 600; color: var(--bd-ink-2); }
 :root[data-ui-style="clean"] .sync-privacy-note {
   background: color-mix(in srgb, var(--primary) 9%, var(--bd-surface));

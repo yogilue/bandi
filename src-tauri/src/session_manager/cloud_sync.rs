@@ -1576,7 +1576,270 @@ impl SessionManager {
     cfg: &crate::sync_bundle::CloudSyncRequestConfig,
   ) -> Result<(), String> {
     self
-      .persist_cloud_sync_config(app, cfg, None, None, None, Some("已登录 Google 云端硬盘"))
+      .persist_cloud_sync_config(app, cfg, None, None, None, Some("已登录 Google 账号"))
+      .await
+  }
+
+  /// Google account sync: the key file in the account decides the passphrase. Other providers: unchanged.
+  async fn cloud_passphrase_for_run(
+    &self,
+    app: &AppHandle,
+    req_cfg: &crate::sync_bundle::CloudSyncRequestConfig,
+    local_passphrase: &str,
+  ) -> Result<String, String> {
+    if req_cfg.provider != CloudSyncProvider::GoogleDrive {
+      return Ok(local_passphrase.to_string());
+    }
+    let resolved =
+      crate::google_drive_sync::resolve_account_key(req_cfg, local_passphrase).await?;
+    if resolved.changed {
+      let _ = self
+        .persist_cloud_sync_config(app, req_cfg, None, Some(&resolved.passphrase), None, None)
+        .await;
+    }
+    Ok(resolved.passphrase)
+  }
+
+  pub async fn manual_cloud_passphrase(
+    &self,
+    app: &AppHandle,
+    cfg: &crate::sync_bundle::CloudSyncRequestConfig,
+    given: String,
+  ) -> Result<String, String> {
+    if cfg.provider != CloudSyncProvider::GoogleDrive {
+      return Ok(given);
+    }
+    let stored = {
+      let locked = self.inner.lock().await;
+      let settings = &locked.store.settings.webdav;
+      if settings.provider == CloudSyncProvider::GoogleDrive {
+        settings.sync_passphrase.clone()
+      } else {
+        String::new()
+      }
+    };
+    self.cloud_passphrase_for_run(app, cfg, &stored).await
+  }
+
+  pub async fn connect_google_account(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    mut cfg: crate::sync_bundle::CloudSyncRequestConfig,
+    typed_passphrase: Option<String>,
+    fresh_login: bool,
+  ) -> Result<GoogleAccountConnectResult, String> {
+    cfg.provider = CloudSyncProvider::GoogleDrive;
+    let (previous_passphrase, previous_interval, include_proxy, last_remote_seen) = {
+      let locked = self.inner.lock().await;
+      let settings = &locked.store.settings.webdav;
+      (
+        if settings.provider == CloudSyncProvider::GoogleDrive {
+          settings.sync_passphrase.clone()
+        } else {
+          String::new()
+        },
+        settings.auto_push_interval_mins,
+        settings.auto_include_proxy,
+        settings.last_remote_exported_at_ms,
+      )
+    };
+    let typed_given = typed_passphrase
+      .as_deref()
+      .is_some_and(|value| !value.trim().is_empty());
+    // Signing in (or typing the passphrase) always brings the account's data in. "Sync now" on a
+    // computer that already follows this account merges only when the account holds something newer.
+    let merge_only_newer_than =
+      if fresh_login || typed_given || previous_passphrase.trim().is_empty() {
+        None
+      } else {
+        Some(last_remote_seen)
+      };
+    self.save_google_drive_login(app, &cfg).await?;
+    let interval = if previous_interval == 0 {
+      15
+    } else {
+      previous_interval
+    };
+    let data = ManagerAccountData {
+      mgr: self,
+      app,
+      cfg: cfg.clone(),
+      include_proxy,
+      followed_passphrase: previous_passphrase.clone(),
+      merge_only_newer_than,
+    };
+    let outcome = crate::google_drive_sync::connect_account(
+      &cfg,
+      &previous_passphrase,
+      typed_passphrase.as_deref(),
+      &data,
+    )
+    .await?;
+    let (passphrase, outcome_str, summary, account_count) = match outcome {
+      crate::google_drive_sync::ConnectOutcome::NeedsPassphrase => {
+        return Ok(GoogleAccountConnectResult {
+          snapshot: self.get_snapshot().await,
+          account: cfg.auth_header_name.clone(),
+          outcome: "needs_passphrase".to_string(),
+          summary: None,
+          account_count: 0,
+        });
+      }
+      crate::google_drive_sync::ConnectOutcome::Restored {
+        passphrase,
+        summary,
+        account_count,
+      } => (passphrase, "restored", Some(summary), account_count),
+      crate::google_drive_sync::ConnectOutcome::Created {
+        passphrase,
+        account_count,
+      } => (passphrase, "created", None, account_count),
+    };
+    let account = cfg.auth_header_name.clone();
+    let snapshot = self
+      .update_cloud_sync_config(
+        app,
+        cfg,
+        &passphrase,
+        true,
+        true,
+        true,
+        true,
+        interval,
+        include_proxy,
+      )
+      .await?;
+    Ok(GoogleAccountConnectResult {
+      snapshot,
+      account,
+      outcome: outcome_str.to_string(),
+      summary,
+      account_count,
+    })
+  }
+
+  pub async fn disconnect_google_account(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) -> Result<ManagerSnapshot, String> {
+    let stored = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.webdav.clone()
+    };
+    if stored.provider != CloudSyncProvider::GoogleDrive {
+      return Err("请先登录 Google 账号".to_string());
+    }
+    let cfg = crate::sync_bundle::CloudSyncRequestConfig {
+      provider: CloudSyncProvider::GoogleDrive,
+      url: stored.url.clone(),
+      username: stored.username.clone(),
+      password: stored.password.clone(),
+      filename: Some(stored.filename.clone()),
+      auth_header_name: String::new(),
+      auth_token: String::new(),
+      gist_id: stored.gist_id.clone(),
+      slot_id: stored.slot_id.clone(),
+      sync_realtime_enabled: stored.sync_realtime_enabled,
+    };
+    // Signing out removes this computer's sync secrets: the sign-in and the key or passphrase.
+    self
+      .update_cloud_sync_config(
+        app,
+        cfg,
+        "",
+        false,
+        stored.auto_pull_on_startup,
+        stored.auto_push_on_auth,
+        stored.auto_pull_on_resume,
+        stored.auto_push_interval_mins,
+        stored.auto_include_proxy,
+      )
+      .await?;
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.store.settings.webdav.last_sync_status = "已登出 Google 账号".to_string();
+      // nothing remote is being followed any more (another account may be signed in next)
+      locked.store.settings.webdav.last_remote_exported_at_ms = 0;
+      locked.persist_metadata()?;
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  pub async fn set_google_account_key_mode(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    mode: String,
+    passphrase: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let stored = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.webdav.clone()
+    };
+    if stored.provider != CloudSyncProvider::GoogleDrive
+      || stored.auth_token.trim().is_empty()
+    {
+      return Err("请先登录 Google 账号".to_string());
+    }
+    let cfg = crate::sync_bundle::CloudSyncRequestConfig {
+      provider: CloudSyncProvider::GoogleDrive,
+      url: stored.url.clone(),
+      username: stored.username.clone(),
+      password: stored.password.clone(),
+      filename: Some(stored.filename.clone()),
+      auth_header_name: stored.auth_header_name.clone(),
+      auth_token: stored.auth_token.clone(),
+      gist_id: stored.gist_id.clone(),
+      slot_id: stored.slot_id.clone(),
+      sync_realtime_enabled: stored.sync_realtime_enabled,
+    };
+    let passphrase = match mode.as_str() {
+      "custom" => {
+        let passphrase = passphrase.unwrap_or_default();
+        if crate::google_drive_sync::is_auto_key(&passphrase) {
+          return Err("自定义口令不能以 bandi-key-v1: 开头".to_string());
+        }
+        crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
+        crate::google_drive_sync::write_account_key(
+          &cfg,
+          &crate::google_drive_sync::AccountKeyState::Custom,
+        )
+        .await?;
+        passphrase
+      }
+      "auto" => {
+        let passphrase = crate::google_drive_sync::generate_account_key();
+        crate::google_drive_sync::write_account_key(
+          &cfg,
+          &crate::google_drive_sync::AccountKeyState::Auto(passphrase.clone()),
+        )
+        .await?;
+        passphrase
+      }
+      _ => return Err("加密方式无效".to_string()),
+    };
+    self
+      .push_cloud_sync(
+        app,
+        cfg.clone(),
+        passphrase.clone(),
+        stored.auto_include_proxy,
+        None,
+      )
+      .await?;
+    self
+      .update_cloud_sync_config(
+        app,
+        cfg,
+        &passphrase,
+        stored.auto_sync_enabled,
+        stored.auto_pull_on_startup,
+        stored.auto_push_on_auth,
+        stored.auto_pull_on_resume,
+        stored.auto_push_interval_mins,
+        stored.auto_include_proxy,
+      )
       .await
   }
 
@@ -1645,6 +1908,58 @@ impl SessionManager {
       cookie_account_count,
       size_bytes,
     })
+  }
+
+  /// Like `pull_cloud_sync`, but `Ok(None)` means the data cannot be opened with this passphrase.
+  /// With `only_if_newer_than`, the merge is skipped when the remote copy is not newer than what this
+  /// computer already merged - merging an older copy would undo local changes not uploaded yet.
+  async fn pull_cloud_sync_checked(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    cfg: crate::sync_bundle::CloudSyncRequestConfig,
+    passphrase: String,
+    include_proxy: bool,
+    only_if_newer_than: Option<u64>,
+  ) -> Result<Option<ImportSyncBundleResponse>, String> {
+    crate::sync_bundle::validate_cloud_sync_request_config(&cfg, true)?;
+    let _ = crate::sync_bundle::validate_sync_passphrase(&passphrase)?;
+    let _guard = self.webdav_sync_lock.lock().await;
+    let encrypted = crate::sync_bundle::download_cloud_sync_bundle(app, &cfg).await?;
+    let payload = match crate::sync_bundle::decrypt_sync_bundle(&encrypted, &passphrase) {
+      Ok(p) => p,
+      Err(err) => {
+        if crate::google_drive_sync::is_wrong_passphrase_error(&err) {
+          return Ok(None);
+        }
+        return Err(err);
+      }
+    };
+    let exported_at = payload.exported_at_ms;
+    if only_if_newer_than.is_some_and(|seen| exported_at <= seen) {
+      return Ok(Some(ImportSyncBundleResponse {
+        snapshot: self.get_snapshot().await,
+        summary: crate::sync_bundle::SyncImportSummary {
+          added_accounts: 0,
+          updated_accounts: 0,
+          imported_cookie_accounts: 0,
+          skipped_cookie_accounts: 0,
+          merged_groups: 0,
+          merged_external_agents: 0,
+          merged_proxy_pools: 0,
+        },
+      }));
+    }
+    let _ = self
+      .persist_cloud_sync_config(
+        app,
+        &cfg,
+        None,
+        Some(&passphrase),
+        Some(exported_at),
+        Some("已从云端拉取并合并"),
+      )
+      .await;
+    Ok(Some(self.apply_sync_bundle(app, payload, include_proxy).await?))
   }
 
   pub async fn pull_cloud_sync(
@@ -2089,6 +2404,24 @@ impl SessionManager {
     }
     let prefix = if is_startup { "启动" } else { "恢复" };
     let _guard = self.webdav_sync_lock.lock().await;
+    let passphrase = match self
+      .cloud_passphrase_for_run(app, &req_cfg, &cfg.sync_passphrase)
+      .await
+    {
+      Ok(passphrase) => passphrase,
+      Err(err) => {
+        self
+          .update_webdav_sync_meta(
+            app,
+            None,
+            None,
+            format!("{prefix}自动拉取跳过：{err}"),
+            None,
+          )
+          .await;
+        return;
+      }
+    };
     let encrypted = match crate::sync_bundle::download_cloud_sync_bundle(app, &req_cfg).await {
       Ok(data) => data,
       Err(err) => {
@@ -2116,11 +2449,23 @@ impl SessionManager {
         return;
       }
     };
-    let payload = match crate::sync_bundle::decrypt_sync_bundle(&encrypted, &cfg.sync_passphrase) {
+    let payload = match crate::sync_bundle::decrypt_sync_bundle(&encrypted, &passphrase) {
       Ok(p) => p,
       Err(err) => {
+        let status = if cfg.provider == CloudSyncProvider::GoogleDrive
+          && crate::google_drive_sync::is_wrong_passphrase_error(&err)
+        {
+          let hint = if crate::google_drive_sync::is_auto_key(&passphrase) {
+            crate::google_drive_sync::ACCOUNT_DATA_UNREADABLE
+          } else {
+            crate::google_drive_sync::ACCOUNT_NEEDS_PASSPHRASE
+          };
+          format!("{prefix}自动拉取跳过：{hint}")
+        } else {
+          format!("自动解密失败：{err}")
+        };
         self
-          .update_webdav_sync_meta(app, None, None, format!("自动解密失败：{err}"), None)
+          .update_webdav_sync_meta(app, None, None, status, None)
           .await;
         return;
       }
@@ -2205,23 +2550,62 @@ impl SessionManager {
 
     let _guard = self.webdav_sync_lock.lock().await;
     let mut remote_ts_seen = cfg.last_remote_exported_at_ms;
+    let passphrase = match self
+      .cloud_passphrase_for_run(app, &req_cfg, &cfg.sync_passphrase)
+      .await
+    {
+      Ok(passphrase) => passphrase,
+      Err(err) => {
+        self
+          .update_webdav_sync_meta(
+            app,
+            None,
+            Some(remote_ts_seen),
+            format!("自动同步跳过：{err}"),
+            None,
+          )
+          .await;
+        return;
+      }
+    };
     // 先检查云端是否有更新版本，若有则先按时间戳增量合并防覆盖
     if crate::sync_bundle::validate_cloud_sync_request_config(&req_cfg, true).is_ok() {
       if let Ok(encrypted_remote) =
         crate::sync_bundle::download_cloud_sync_bundle(app, &req_cfg).await
       {
-        if let Ok(remote_payload) =
-          crate::sync_bundle::decrypt_sync_bundle(&encrypted_remote, &cfg.sync_passphrase)
-        {
-          if remote_payload.exported_at_ms > remote_ts_seen {
-            remote_ts_seen = remote_payload.exported_at_ms;
-            if self
-              .apply_sync_bundle(app, remote_payload, cfg.auto_include_proxy)
-              .await
-              .is_ok()
+        match crate::sync_bundle::decrypt_sync_bundle(&encrypted_remote, &passphrase) {
+          Ok(remote_payload) => {
+            if remote_payload.exported_at_ms > remote_ts_seen {
+              remote_ts_seen = remote_payload.exported_at_ms;
+              if self
+                .apply_sync_bundle(app, remote_payload, cfg.auto_include_proxy)
+                .await
+                .is_ok()
+              {
+                let mut locked = self.inner.lock().await;
+                locked.notice = None;
+              }
+            }
+          }
+          Err(err) => {
+            if cfg.provider == CloudSyncProvider::GoogleDrive
+              && crate::google_drive_sync::is_wrong_passphrase_error(&err)
             {
-              let mut locked = self.inner.lock().await;
-              locked.notice = None;
+              let hint = if crate::google_drive_sync::is_auto_key(&passphrase) {
+                crate::google_drive_sync::ACCOUNT_DATA_UNREADABLE
+              } else {
+                crate::google_drive_sync::ACCOUNT_NEEDS_PASSPHRASE
+              };
+              self
+                .update_webdav_sync_meta(
+                  app,
+                  None,
+                  Some(remote_ts_seen),
+                  format!("自动同步跳过：{hint}"),
+                  None,
+                )
+                .await;
+              return;
             }
           }
         }
@@ -2258,7 +2642,7 @@ impl SessionManager {
       }
     };
     let new_exported_at = payload.exported_at_ms;
-    let encrypted = match crate::sync_bundle::encrypt_sync_bundle(&payload, &cfg.sync_passphrase) {
+    let encrypted = match crate::sync_bundle::encrypt_sync_bundle(&payload, &passphrase) {
       Ok(b) => b,
       Err(err) => {
         self
@@ -3688,5 +4072,55 @@ impl SessionManager {
     };
     self.emit_snapshot(app, &snap);
     Ok(snap)
+  }
+}
+
+/// Adapter: lets the Google connect flow pull and push through the session manager.
+struct ManagerAccountData<'a> {
+  mgr: &'a Arc<SessionManager>,
+  app: &'a AppHandle,
+  cfg: crate::sync_bundle::CloudSyncRequestConfig,
+  include_proxy: bool,
+  /// The passphrase this computer has been syncing with (empty when it was not following yet).
+  followed_passphrase: String,
+  /// `Some(ts)`: skip the merge unless the account's copy is newer than `ts`.
+  merge_only_newer_than: Option<u64>,
+}
+
+impl crate::google_drive_sync::AccountData for ManagerAccountData<'_> {
+  type Summary = crate::sync_bundle::SyncImportSummary;
+
+  async fn pull(&self, passphrase: &str) -> Result<Option<Self::Summary>, String> {
+    // A different passphrase than the one followed so far means the data was re-keyed: merge it.
+    let only_if_newer_than = if passphrase == self.followed_passphrase {
+      self.merge_only_newer_than
+    } else {
+      None
+    };
+    let pulled = self
+      .mgr
+      .pull_cloud_sync_checked(
+        self.app,
+        self.cfg.clone(),
+        passphrase.to_string(),
+        self.include_proxy,
+        only_if_newer_than,
+      )
+      .await?;
+    Ok(pulled.map(|response| response.summary))
+  }
+
+  async fn push(&self, passphrase: &str) -> Result<usize, String> {
+    let pushed = self
+      .mgr
+      .push_cloud_sync(
+        self.app,
+        self.cfg.clone(),
+        passphrase.to_string(),
+        self.include_proxy,
+        None,
+      )
+      .await?;
+    Ok(pushed.account_count)
   }
 }

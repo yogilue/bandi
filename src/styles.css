@@ -11063,6 +11063,11 @@ body.wx-col-resizing * {
   overflow: hidden;
 }
 
+/* 對話框是直向 flex：收合區塊展開後不能被壓扁（內容多時改由對話框捲動） */
+.sync-modal-card > .sync-collapse-box {
+  flex-shrink: 0;
+}
+
 .sync-collapse-summary {
   padding: 10px 12px;
   font-size: 13px;

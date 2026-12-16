@@ -2123,34 +2123,63 @@ async fn scan_sync_qr_code(
 }
 
 #[tauri::command]
-async fn start_google_drive_login(
-  app: AppHandle,
-  mgr: State<'_, Arc<SessionManager>>,
-  webview: tauri::Webview,
-  config: CloudSyncRequestConfig,
-  language: Option<String>,
-) -> Result<google_drive_sync::GoogleDriveLoginResult, String> {
-  if webview.label() != "manager" {
-    return Err("仅账号管理页可以登录 Google 云端硬盘".to_string());
-  }
-  let login =
-    google_drive_sync::start_login(&config.username, &config.password, language.as_deref())
-      .await?;
-  let mut saved = config;
-  saved.provider = storage::CloudSyncProvider::GoogleDrive;
-  saved.auth_token = login.refresh_token.clone();
-  saved.auth_header_name = login.account.clone();
-  mgr.save_google_drive_login(&app, &saved).await?;
-  Ok(login)
-}
-
-#[tauri::command]
 fn cancel_google_drive_login(webview: tauri::Webview) -> Result<(), String> {
   if webview.label() != "manager" {
     return Err("仅账号管理页可以取消 Google 登录".to_string());
   }
   google_drive_sync::cancel_login();
   Ok(())
+}
+
+#[tauri::command]
+async fn connect_google_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  mut config: CloudSyncRequestConfig,
+  language: Option<String>,
+  passphrase: Option<String>,
+) -> Result<session_manager::GoogleAccountConnectResult, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以连接 Google 账号".to_string());
+  }
+  let fresh_login = config.auth_token.trim().is_empty();
+  if fresh_login {
+    let login =
+      google_drive_sync::start_login(&config.username, &config.password, language.as_deref())
+        .await?;
+    config.auth_token = login.refresh_token.clone();
+    config.auth_header_name = login.account.clone();
+  }
+  mgr
+    .connect_google_account(&app, config, passphrase, fresh_login)
+    .await
+}
+
+#[tauri::command]
+async fn disconnect_google_account(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+) -> Result<session_manager::ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以登出 Google 账号".to_string());
+  }
+  mgr.disconnect_google_account(&app).await
+}
+
+#[tauri::command]
+async fn set_google_account_key_mode(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  mode: String,
+  passphrase: Option<String>,
+) -> Result<session_manager::ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("仅账号管理页可以修改 Google 账号的加密方式".to_string());
+  }
+  mgr.set_google_account_key_mode(&app, mode, passphrase).await
 }
 
 #[tauri::command]
@@ -2179,6 +2208,7 @@ async fn push_cloud_sync(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以上传云端同步".to_string());
   }
+  let passphrase = mgr.manual_cloud_passphrase(&app, &config, passphrase).await?;
   mgr
     .push_cloud_sync(
       &app,
@@ -2202,6 +2232,7 @@ async fn pull_cloud_sync(
   if webview.label() != "manager" {
     return Err("仅账号管理页可以拉取云端同步".to_string());
   }
+  let passphrase = mgr.manual_cloud_passphrase(&app, &config, passphrase).await?;
   mgr
     .pull_cloud_sync(&app, config, passphrase, include_proxy.unwrap_or(false))
     .await
@@ -3289,8 +3320,10 @@ pub fn run() {
       test_webdav_sync,
       push_webdav_sync,
       pull_webdav_sync,
-      start_google_drive_login,
       cancel_google_drive_login,
+      connect_google_account,
+      disconnect_google_account,
+      set_google_account_key_mode,
       test_cloud_sync,
       push_cloud_sync,
       pull_cloud_sync,

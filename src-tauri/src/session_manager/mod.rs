@@ -500,6 +500,17 @@ pub struct ImportSyncBundleResponse {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct GoogleAccountConnectResult {
+  pub snapshot: ManagerSnapshot,
+  pub account: String,
+  /// "restored" | "created" | "needs_passphrase"
+  pub outcome: String,
+  pub summary: Option<crate::sync_bundle::SyncImportSummary>,
+  pub account_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ExportChatMarkdownResponse {
   pub filename: String,
   pub saved_path: Option<String>,

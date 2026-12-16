@@ -75,7 +75,7 @@ import type {
   CloudSyncProvider,
   CloudSyncPushResult,
   CloudSyncTestResult,
-  GoogleDriveLoginResult,
+  GoogleAccountConnectResult,
   LanSyncShareInfo,
   ManagerSnapshot,
   NotificationClickTarget,
@@ -456,6 +456,12 @@ type ModalMode =
       selfHostedRevokingId?: string | null;
       selfHostedLogoutBusy?: boolean;
       googleLoginBusy?: boolean;
+      googleSyncBusy?: boolean;
+      googleNeedsPassphrase?: boolean;
+      googlePassDraft?: string;
+      googleAdvancedOpen?: boolean;
+      googleKeyEdit?: boolean;
+      googleKeyDraft?: string;
       googleOwnClient?: boolean;
       webdavTestBusy?: boolean;
       webdavPushBusy?: boolean;
@@ -3342,9 +3348,9 @@ function getCloudSyncIndicator(state: ManagerSnapshot): {
     return {
       dotClass: auto ? "online" : "idle",
       badgeClass: auto ? "online" : "offline",
-      badgeText: auto ? t("Google 云端硬盘已启用") : t("Google 云端硬盘已登录"),
+      badgeText: auto ? t("Google 账号同步已开启") : t("Google 账号已登录"),
       subtitle: account,
-      tooltip: t("Google 云端硬盘同步 · {0}", account),
+      tooltip: t("Google 账号同步 · {0}", account),
     };
   }
   if (w.provider === "webdav" && w.autoSyncEnabled) {
@@ -6421,6 +6427,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         modal.selfHostedDevicesBusy ||
         modal.selfHostedLogoutBusy ||
         modal.googleLoginBusy ||
+        modal.googleSyncBusy ||
         Boolean(modal.selfHostedRevokingId) ||
         modal.cloudConfigQrBusy ||
         modal.cloudConfigImportBusy ||
@@ -6577,9 +6584,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               const showGoogleDriveTab = !isMobilePlatform(state.platform);
               const providerTabsHtml = `
             <div class="cloud-provider-tabs ${showGoogleDriveTab ? "cols-3" : ""}">
+              ${showGoogleDriveTab ? `<button class="cloud-provider-tab ${modal.cloudProvider === "google_drive" ? "active" : ""}" data-cloud-provider="google_drive" type="button" ${busyAny ? "disabled" : ""}>${tHtml("Google 账号")}</button>` : ""}
               <button class="cloud-provider-tab ${modal.cloudProvider === "self_hosted" ? "active" : ""}" data-cloud-provider="self_hosted" type="button" ${busyAny ? "disabled" : ""}>${tHtml("自建同步服务")}</button>
               <button class="cloud-provider-tab ${modal.cloudProvider === "webdav" ? "active" : ""}" data-cloud-provider="webdav" type="button" ${busyAny ? "disabled" : ""}>WebDAV</button>
-              ${showGoogleDriveTab ? `<button class="cloud-provider-tab ${modal.cloudProvider === "google_drive" ? "active" : ""}" data-cloud-provider="google_drive" type="button" ${busyAny ? "disabled" : ""}>${tHtml("Google 云端硬盘")}</button>` : ""}
             </div>
         `;
               if (modal.cloudProvider === "self_hosted") {
@@ -6702,55 +6709,17 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               const googleAccount = modal.cloudAuthHeaderDraft.trim();
               const builtin = Boolean(snapshot?.googleDriveBuiltinClient);
               const showGoogleOwnClient = !builtin || Boolean(modal.googleOwnClient);
-              const googleDriveConfigHtml = `
-          <div class="sync-section">
-            <div class="sync-section-title">${tHtml("Google 云端硬盘同步")}</div>
-            <div class="modal-hint">${builtin && !modal.googleOwnClient ? tHtml("点击「使用 Google 登录」，在浏览器选择账号并允许后会自动接回这里，不需要填写任何资料。备份保存在你自己 Google 云端硬盘的应用专属隐藏文件夹，所有数据均在本机 AES-256-GCM 端到端加密后上传。") : tHtml("备份保存在你自己 Google 云端硬盘的应用专属隐藏文件夹，所有数据均在本机 AES-256-GCM 端到端加密后上传。需要先在 Google Cloud 创建自己的 OAuth 客户端（应用类型选「桌面应用」）并启用 Google Drive API，每台电脑都填写同一组客户端 ID；也可以把 Google 提供的 JSON 内容直接粘贴到客户端 ID 输入框。")}</div>
-            ${providerTabsHtml}
-            ${showGoogleOwnClient ? `<div class="sync-inline-row">
-              <input id="sync-webdav-user" class="modal-input" maxlength="256" placeholder="${tHtml("OAuth 客户端 ID（Client ID）")}" value="${escapeHtml(modal.webdavUserDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
-              <input id="sync-webdav-pass" class="modal-input" type="password" maxlength="256" placeholder="${tHtml("客户端密钥（Client secret）")}" value="${escapeHtml(modal.webdavPassDraft)}" autocomplete="new-password" ${busyAny ? "disabled" : ""} />
-            </div>` : ""}
-            <div class="sync-inline-row">
-              <button id="sync-gdrive-login-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.googleLoginBusy ? t("等待浏览器授权...") : googleLoggedIn ? t("重新登录 Google") : t("使用 Google 登录")}</button>
-              ${modal.googleLoginBusy ? `<button id="sync-gdrive-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>` : ""}
-              <span class="modal-desc">${googleLoggedIn ? tHtml("已登录：{0}", escapeHtml(googleAccount || t("Google 账号"))) : tHtml("尚未登录 Google")}</span>
-              ${builtin && !modal.googleOwnClient ? `<button id="sync-gdrive-own-client-btn" class="mini-link-btn" type="button" ${busyAny ? "disabled" : ""}>${tHtml("进阶：改用自己的 OAuth 客户端")}</button>` : ""}
-              ${builtin && modal.googleOwnClient ? `<button id="sync-gdrive-builtin-client-btn" class="mini-link-btn" type="button" ${busyAny ? "disabled" : ""}>${tHtml("改回内置登录")}</button>` : ""}
-            </div>
-            <div class="sync-inline-row">
-              <input id="sync-webdav-filename" class="modal-input" maxlength="128" placeholder="${tHtml("同步文件名（默认 maam-sync.maam）")}" value="${escapeHtml(modal.webdavFilenameDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
-              <button id="sync-webdav-test-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavTestBusy ? t("测试中...") : t("测试连接")}</button>
-            </div>
-            ${modal.webdavHint ? `<div class="modal-hint">${escapeHtml(tBackend(modal.webdavHint))}</div>` : ""}
-          </div>`;
-              return `
-          ${isGoogleDrive ? googleDriveConfigHtml : `
-          <div class="sync-section">
-            <div class="sync-section-title">${tHtml("WebDAV 私有云配置")}</div>
-            <div class="modal-hint">${tHtml("支持坚果云、Nextcloud、AList / OpenList、NAS 等标准 WebDAV，所有数据均在本机 AES-256-GCM 端到端加密后上传。")}</div>
-            ${providerTabsHtml}
-            <input id="sync-webdav-url" class="modal-input" maxlength="512" placeholder="${tHtml("WebDAV 地址（如 https://dav.jianguoyun.com/dav/diehao/）")}" value="${escapeHtml(modal.webdavUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
-            <div class="sync-inline-row">
-              <input id="sync-webdav-user" class="modal-input" maxlength="128" placeholder="${tHtml("用户名 / 邮箱")}" value="${escapeHtml(modal.webdavUserDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
-              <input id="sync-webdav-pass" class="modal-input" type="password" maxlength="256" placeholder="${tHtml("应用密码")}" value="${escapeHtml(modal.webdavPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
-            </div>
-            <div class="sync-inline-row">
-              <input id="sync-webdav-filename" class="modal-input" maxlength="128" placeholder="${tHtml("同步文件名（默认 maam-sync.maam）")}" value="${escapeHtml(modal.webdavFilenameDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
-              <button id="sync-webdav-test-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavTestBusy ? t("测试中...") : t("测试连接")}</button>
-            </div>
-            ${modal.webdavHint ? `<div class="modal-hint">${escapeHtml(tBackend(modal.webdavHint))}</div>` : ""}
-          </div>`}
-          <div class="sync-section">
-            <div class="sync-section-title">${tHtml("端到端加密上传与合并")}</div>
-            <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置/输入端到端加密口令（至少 4 位，两端需一致）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
-            <div class="sync-ops-row">
-              <button id="sync-webdav-push-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? t("加密上传中...") : t("加密上传到云端")}</button>
-              <button id="sync-webdav-pull-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPullBusy ? t("拉取解密中...") : t("从云端拉取并合并")}</button>
-            </div>
-          </div>
-          <div class="sync-section webdav-auto-box">
-            <div class="sync-section-title">${isGoogleDrive ? tHtml("Google 云端硬盘定时自动同步") : tHtml("WebDAV 定时自动同步")}</div>
+              const googleStoredPass =
+                state.settings.webdav?.provider === "google_drive" ? (state.settings.webdav.syncPassphrase ?? "") : "";
+              const googleKeyMode = googleStoredPass.startsWith("bandi-key-v1:")
+                ? "auto"
+                : googleStoredPass
+                  ? "custom"
+                  : "none";
+              const cloudLastSyncHtml = state.settings.webdav?.lastSyncStatus
+                ? `<div class="modal-hint">${tHtml("最近同步：{0}{1}", escapeHtml(tBackend(state.settings.webdav.lastSyncStatus)), state.settings.webdav.lastSyncAtMs ? ` (${escapeHtml(formatLocalDateTime(state.settings.webdav.lastSyncAtMs))})` : "")}</div>`
+                : "";
+              const cloudAutoSyncOptionsHtml = `
             <label class="sync-relay-toggle">
               <input id="sync-webdav-auto-enabled" type="checkbox" ${modal.webdavAutoEnabled ? "checked" : ""} ${busyAny ? "disabled" : ""} />
               <span>${tHtml("开启后台定时自动推送变更")}</span>
@@ -6786,13 +6755,87 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </select>
               <button id="sync-webdav-auto-save-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavAutoSaving ? t("保存中...") : t("保存自动同步设置")}</button>
             </div>
-            ${
-              state.settings.webdav?.lastSyncStatus
-                ? `<div class="modal-hint">${tHtml("最近同步：{0}{1}", escapeHtml(tBackend(state.settings.webdav.lastSyncStatus)), state.settings.webdav.lastSyncAtMs ? ` (${escapeHtml(formatLocalDateTime(state.settings.webdav.lastSyncAtMs))})` : "")}</div>`
-                : ""
-            }
+            `;
+              const googleDriveConfigHtml = `
+          <div class="sync-section google-account-box">
+            <div class="sync-section-title">${tHtml("Google 账号同步")}</div>
+            <div class="modal-hint">${tHtml("登录 Google 账号后，这台电脑的账号与登录状态会自动保存到你的 Google 账号；在其他电脑登录同一个 Google 账号，就会自动带回来。")}</div>
+            ${showGoogleOwnClient ? `<div class="modal-hint">${tHtml("需要先在 Google Cloud 创建自己的 OAuth 客户端（应用类型选「桌面应用」）并启用 Google Drive API，每台电脑都填写同一组客户端 ID；也可以把 Google 提供的 JSON 内容直接粘贴到客户端 ID 输入框。")}</div>` : ""}
+            ${providerTabsHtml}
+            ${showGoogleOwnClient ? `<div class="sync-inline-row">
+              <input id="sync-webdav-user" class="modal-input" maxlength="256" placeholder="${tHtml("OAuth 客户端 ID（Client ID）")}" value="${escapeHtml(modal.webdavUserDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+              <input id="sync-webdav-pass" class="modal-input" type="password" maxlength="256" placeholder="${tHtml("客户端密钥（Client secret）")}" value="${escapeHtml(modal.webdavPassDraft)}" autocomplete="new-password" ${busyAny ? "disabled" : ""} />
+            </div>` : ""}
+            ${!googleLoggedIn || modal.googleLoginBusy ? `<div class="sync-inline-row">
+              <button id="sync-gdrive-login-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.googleLoginBusy ? t("等待浏览器授权...") : t("使用 Google 登录")}</button>
+              ${modal.googleLoginBusy ? `<button id="sync-gdrive-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>` : ""}
+              <span class="modal-desc">${tHtml("尚未登录 Google")}</span>
+              ${builtin && !modal.googleOwnClient ? `<button id="sync-gdrive-own-client-btn" class="mini-link-btn" type="button" ${busyAny ? "disabled" : ""}>${tHtml("进阶：改用自己的 OAuth 客户端")}</button>` : ""}
+              ${builtin && modal.googleOwnClient ? `<button id="sync-gdrive-builtin-client-btn" class="mini-link-btn" type="button" ${busyAny ? "disabled" : ""}>${tHtml("改回内置登录")}</button>` : ""}
+            </div>` : `<div class="sync-inline-row">
+              <span class="modal-desc">${tHtml("已登录：{0}", escapeHtml(googleAccount || t("Google 账号")))}</span>
+              <button id="sync-gaccount-sync-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.googleSyncBusy ? t("同步中...") : t("立即同步")}</button>
+              <button id="sync-gaccount-signout-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${tHtml("登出 Google 账号")}</button>
+              <button id="sync-gdrive-login-btn" class="mini-link-btn" type="button" ${busyAny ? "disabled" : ""}>${tHtml("重新登录 Google")}</button>
+            </div>`}
+            ${modal.webdavHint ? `<div class="modal-hint">${escapeHtml(tBackend(modal.webdavHint))}</div>` : ""}
+            ${modal.googleNeedsPassphrase && googleLoggedIn ? `<div class="sync-inline-row">
+              <input id="sync-gaccount-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("这个 Google 账号的同步口令")}" value="${escapeHtml(modal.googlePassDraft ?? "")}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+              <button id="sync-gaccount-pass-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${tHtml("继续")}</button>
+            </div>` : ""}
+            ${cloudLastSyncHtml}
           </div>
-          ${qrDetailsHtml(tHtml("跨设备一键绑定（二维码 / 配置串）"), true)}
+          <details id="sync-gaccount-advanced" class="sync-section sync-collapse-box" ${modal.googleAdvancedOpen ? "open" : ""}>
+            <summary class="sync-collapse-summary">${tHtml("进阶设置")}</summary>
+            <div class="sync-collapse-body">
+              <div class="modal-desc">${tHtml("加密方式：{0}", googleLoggedIn && googleKeyMode === "auto" ? tHtml("密钥由 Google 账号保管，登录即可同步") : googleLoggedIn && googleKeyMode === "custom" ? tHtml("使用自定义口令，其他电脑要输入一次") : tHtml("登录后自动设置"))}${googleLoggedIn && googleKeyMode === "auto" ? ` <button id="sync-gaccount-key-custom-btn" class="mini-link-btn" type="button" ${!googleLoggedIn || busyAny ? "disabled" : ""}>${tHtml("改用自定义口令")}</button>` : googleLoggedIn && googleKeyMode === "custom" ? ` <button id="sync-gaccount-key-auto-btn" class="mini-link-btn" type="button" ${!googleLoggedIn || busyAny ? "disabled" : ""}>${tHtml("改回由 Google 账号保管")}</button>` : ""}</div>
+              ${modal.googleKeyEdit && googleKeyMode === "auto" ? `<div class="sync-inline-row">
+                <input id="sync-gaccount-key-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("自定义同步口令（至少 4 位）")}" value="${escapeHtml(modal.googleKeyDraft ?? "")}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+                <button id="sync-gaccount-key-apply-btn" class="btn primary" type="button" ${!googleLoggedIn || busyAny ? "disabled" : ""}>${tHtml("套用")}</button>
+              </div>
+              <div class="modal-hint">${tHtml("改用自定义口令后，其他电脑登录 Google 账号时要输入一次这个口令。")}</div>` : ""}
+              <div class="sync-inline-row">
+                <label class="modal-desc" for="sync-webdav-filename">${tHtml("同步文件名")}</label>
+                <input id="sync-webdav-filename" class="modal-input" maxlength="128" placeholder="${tHtml("同步文件名（默认 maam-sync.maam）")}" value="${escapeHtml(modal.webdavFilenameDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+                <button id="sync-webdav-test-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavTestBusy ? t("测试中...") : t("测试连接")}</button>
+              </div>
+              <div class="sync-ops-row">
+                <button id="sync-webdav-push-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? t("加密上传中...") : t("加密上传到云端")}</button>
+                <button id="sync-webdav-pull-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPullBusy ? t("拉取解密中...") : t("从云端拉取并合并")}</button>
+              </div>
+              <div class="modal-desc">${tHtml("自动同步选项")}</div>
+              ${cloudAutoSyncOptionsHtml}
+            </div>
+          </details>`;
+              return `
+          ${isGoogleDrive ? googleDriveConfigHtml : `
+          <div class="sync-section">
+            <div class="sync-section-title">${tHtml("WebDAV 私有云配置")}</div>
+            <div class="modal-hint">${tHtml("支持坚果云、Nextcloud、AList / OpenList、NAS 等标准 WebDAV，所有数据均在本机 AES-256-GCM 端到端加密后上传。")}</div>
+            ${providerTabsHtml}
+            <input id="sync-webdav-url" class="modal-input" maxlength="512" placeholder="${tHtml("WebDAV 地址（如 https://dav.jianguoyun.com/dav/diehao/）")}" value="${escapeHtml(modal.webdavUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+            <div class="sync-inline-row">
+              <input id="sync-webdav-user" class="modal-input" maxlength="128" placeholder="${tHtml("用户名 / 邮箱")}" value="${escapeHtml(modal.webdavUserDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+              <input id="sync-webdav-pass" class="modal-input" type="password" maxlength="256" placeholder="${tHtml("应用密码")}" value="${escapeHtml(modal.webdavPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+            </div>
+            <div class="sync-inline-row">
+              <input id="sync-webdav-filename" class="modal-input" maxlength="128" placeholder="${tHtml("同步文件名（默认 maam-sync.maam）")}" value="${escapeHtml(modal.webdavFilenameDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+              <button id="sync-webdav-test-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavTestBusy ? t("测试中...") : t("测试连接")}</button>
+            </div>
+            ${modal.webdavHint ? `<div class="modal-hint">${escapeHtml(tBackend(modal.webdavHint))}</div>` : ""}
+          </div>
+          <div class="sync-section">
+            <div class="sync-section-title">${tHtml("端到端加密上传与合并")}</div>
+            <input id="sync-webdav-sync-pass" class="modal-input" type="password" maxlength="128" placeholder="${tHtml("设置/输入端到端加密口令（至少 4 位，两端需一致）")}" value="${escapeHtml(modal.webdavSyncPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+            <div class="sync-ops-row">
+              <button id="sync-webdav-push-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPushBusy ? t("加密上传中...") : t("加密上传到云端")}</button>
+              <button id="sync-webdav-pull-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.webdavPullBusy ? t("拉取解密中...") : t("从云端拉取并合并")}</button>
+            </div>
+          </div>
+          <div class="sync-section webdav-auto-box">
+            <div class="sync-section-title">${tHtml("WebDAV 定时自动同步")}</div>${cloudAutoSyncOptionsHtml}${cloudLastSyncHtml}
+          </div>
+          ${qrDetailsHtml(tHtml("跨设备一键绑定（二维码 / 配置串）"), true)}`}
         `;
             })()
           : `
@@ -6829,18 +6872,22 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         `;
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
-        <div class="modal-card sync-modal-card" data-sync-tab="${modal.tab}">
+        <div class="modal-card sync-modal-card" data-sync-tab="${modal.tab}" data-sync-provider="${modal.cloudProvider}">
           <div class="modal-title">${tHtml("多端加密同步")}</div>
           <div class="sync-tabs">
             <button id="sync-tab-lan" class="sync-tab-btn ${modal.tab === "lan" ? "active" : ""}" type="button" ${busyAny ? "disabled" : ""}>${tHtml("扫码 / 局域网")}</button>
             <button id="sync-tab-webdav" class="sync-tab-btn ${modal.tab === "webdav" ? "active" : ""}" type="button" ${busyAny ? "disabled" : ""}>${tHtml("云端自动同步")}</button>
             <button id="sync-tab-file" class="sync-tab-btn ${modal.tab === "file" ? "active" : ""}" type="button" ${busyAny ? "disabled" : ""}>${tHtml("加密备份文件")}</button>
           </div>
-          <label class="sync-relay-toggle">
+          ${
+            modal.tab === "webdav" && modal.cloudProvider === "google_drive"
+              ? ""
+              : `<label class="sync-relay-toggle">
             <input id="sync-include-proxy-toggle" type="checkbox" ${modal.includeProxy ? "checked" : ""} ${busyAny ? "disabled" : ""} />
             <span>${tHtml("同步 / 导出时包含账号代理与代理池配置（默认关闭，跨设备建议关闭）")}</span>
           </label>
-          ${syncAccountPickerHtml}
+          ${syncAccountPickerHtml}`
+          }
           ${tabBody}
           ${
             summary
@@ -13697,8 +13744,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
     const w = state.settings.webdav;
     const savedIncludeProxy = loadSavedIncludeProxy(Boolean(w?.autoIncludeProxy));
+    const cloudUnconfigured =
+      !isMobilePlatform(state.platform) &&
+      !w?.url?.trim() &&
+      !w?.username?.trim() &&
+      !w?.authToken?.trim() &&
+      !w?.autoSyncEnabled;
     const preferCloudTab = Boolean(
-      (w?.provider === "self_hosted" && (w.url?.trim() || w.authToken?.trim())) ||
+      cloudUnconfigured ||
+        (w?.provider === "self_hosted" && (w.url?.trim() || w.authToken?.trim())) ||
         (w?.provider === "google_drive" && w.authToken?.trim()) ||
         w?.autoSyncEnabled
     );
@@ -13714,7 +13768,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       lanShareInfo: null,
       lanPullAddrDraft: "",
       lanPullPassDraft: "",
-      cloudProvider: normalizeCloudProviderUi(w?.provider),
+      cloudProvider: cloudUnconfigured ? "google_drive" : normalizeCloudProviderUi(w?.provider),
       googleOwnClient: !Boolean(snapshot?.googleDriveBuiltinClient) || (w?.provider === "google_drive" && Boolean(w?.username?.trim())),
       webdavUrlDraft: state.settings.webdav?.url ?? "",
       webdavUserDraft: state.settings.webdav?.username ?? "",
@@ -13724,7 +13778,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cloudAuthTokenDraft: state.settings.webdav?.authToken ?? "",
       cloudGistIdDraft: state.settings.webdav?.gistId ?? "",
       cloudSlotIdDraft: state.settings.webdav?.slotId || "default",
-      webdavSyncPassDraft: state.settings.webdav?.syncPassphrase ?? "",
+      webdavSyncPassDraft: cloudUnconfigured ? "" : (state.settings.webdav?.syncPassphrase ?? ""),
       webdavAutoEnabled: Boolean(state.settings.webdav?.autoSyncEnabled),
       webdavAutoPullStartup: state.settings.webdav?.autoPullOnStartup ?? true,
       cloudAutoPushOnAuth: state.settings.webdav?.autoPushOnAuth ?? true,
@@ -16373,6 +16427,29 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.selfHostedRealtimeEnabled = w.syncRealtimeEnabled ?? true;
   };
 
+  const applyGoogleConnectResult = (
+    cur: Extract<typeof modal, { kind: "sync" }>,
+    res: GoogleAccountConnectResult,
+    viaSyncNow = false
+  ) => {
+    const googleAdvancedOpen = cur.googleAdvancedOpen;
+    snapshot = res.snapshot;
+    syncViewModeFromSnapshot(snapshot);
+    syncCloudModalDrafts(cur, res.snapshot);
+    cur.googleAdvancedOpen = googleAdvancedOpen;
+    cur.googleNeedsPassphrase = res.outcome === "needs_passphrase";
+    cur.googlePassDraft = "";
+    cur.error = undefined;
+    const added = res.summary?.addedAccounts ?? 0;
+    const updated = res.summary?.updatedAccounts ?? 0;
+    cur.webdavHint =
+      res.outcome === "needs_passphrase" ? t("这个 Google 账号里的资料用自定义口令保护，请输入口令后继续")
+      : viaSyncNow && res.outcome === "restored" && added + updated > 0 ? t("同步完成：从 Google 账号带回新增 {0} 个账号、更新 {1} 个；这台电脑的 {2} 个账号已保存到 Google 账号", added, updated, res.accountCount)
+      : viaSyncNow ? t("同步完成：这台电脑的 {0} 个账号已保存到 Google 账号", res.accountCount)
+      : res.outcome === "restored" ? t("已从你的 Google 账号带回资料：新增 {0} 个账号、更新 {1} 个，之后会自动同步", added, updated)
+      : t("已把这台电脑的 {0} 个账号保存到你的 Google 账号，之后会自动同步", res.accountCount);
+  };
+
   document.querySelectorAll<HTMLButtonElement>("[data-cloud-provider]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "sync") return;
@@ -16413,6 +16490,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               gistId: "",
               slotId: "default",
             });
+      const storedPass = state.settings.webdav?.syncPassphrase ?? "";
+      if (next === "google_drive") {
+        modal.webdavSyncPassDraft = savedProvider === "google_drive" ? storedPass : "";
+      } else if (modal.cloudProvider === "google_drive") {
+        modal.webdavSyncPassDraft = savedProvider === "google_drive" ? "" : storedPass;
+      }
       modal.cloudProvider = next;
       modal.webdavUrlDraft = restored.url;
       modal.webdavUserDraft = restored.username;
@@ -16698,23 +16781,42 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.googleLoginBusy = true;
     cur.error = undefined;
     cur.webdavHint = t("已打开系统浏览器，请在浏览器完成 Google 授权后回到这里");
+    const tokenBefore = snapshot?.settings.webdav?.authToken ?? "";
     render();
     try {
-      const res = await invoke<GoogleDriveLoginResult>("start_google_drive_login", {
-        config: buildCloudRequestConfig(cur),
+      const res = await invoke<GoogleAccountConnectResult>("connect_google_account", {
+        config: { ...buildCloudRequestConfig(cur), authToken: "" },
         language: getLanguage(),
+        passphrase: null,
       });
       if (modal === cur) {
-        cur.cloudAuthTokenDraft = res.refreshToken;
-        cur.cloudAuthHeaderDraft = res.account;
-        cur.webdavHint = res.account
-          ? t("Google 登录成功：{0}", res.account)
-          : t("Google 登录成功");
+        applyGoogleConnectResult(cur, res);
       }
     } catch (err) {
       if (modal === cur) {
-        cur.error = String(err);
+        const message = String(err);
+        cur.error = message;
         cur.webdavHint = undefined;
+        // The sign-in itself may have gone through before a later step failed: show the signed-in
+        // state, so the user can act on the message instead of signing in again and again.
+        try {
+          const latest = await invoke<ManagerSnapshot>("get_manager_state");
+          const saved = latest.settings.webdav;
+          if (
+            modal === cur &&
+            saved?.provider === "google_drive" &&
+            Boolean(saved.authToken?.trim()) &&
+            saved.authToken !== tokenBefore
+          ) {
+            const advancedOpen = cur.googleAdvancedOpen;
+            snapshot = latest;
+            syncViewModeFromSnapshot(snapshot);
+            syncCloudModalDrafts(cur, latest);
+            cur.googleAdvancedOpen = advancedOpen;
+            cur.error = message;
+          }
+        } catch {
+        }
       }
     } finally {
       if (modal === cur) {
@@ -16752,6 +16854,175 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.webdavHint = hadToken ? t("已切换登录方式，请重新点击「使用 Google 登录」") : undefined;
     modal.error = undefined;
     render();
+  });
+
+  document.querySelector("#sync-gaccount-sync-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.googleSyncBusy) return;
+    cur.googleSyncBusy = true;
+    cur.error = undefined;
+    render();
+    try {
+      const res = await invoke<GoogleAccountConnectResult>("connect_google_account", {
+        config: buildCloudRequestConfig(cur),
+        language: getLanguage(),
+        passphrase: null,
+      });
+      if (modal === cur) {
+        applyGoogleConnectResult(cur, res, true);
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.googleSyncBusy = false;
+        render();
+      }
+    }
+  });
+
+  document.querySelector("#sync-gaccount-pass-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.googleSyncBusy) return;
+    const passphrase = cur.googlePassDraft ?? "";
+    if (!passphrase) {
+      cur.error = t("请先输入口令");
+      render();
+      return;
+    }
+    cur.googleSyncBusy = true;
+    cur.error = undefined;
+    render();
+    try {
+      const res = await invoke<GoogleAccountConnectResult>("connect_google_account", {
+        config: buildCloudRequestConfig(cur),
+        language: getLanguage(),
+        passphrase,
+      });
+      if (modal === cur) {
+        applyGoogleConnectResult(cur, res);
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.googleSyncBusy = false;
+        render();
+      }
+    }
+  });
+
+  document.querySelector("#sync-gaccount-pass")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.googlePassDraft = (ev.currentTarget as HTMLInputElement).value;
+  });
+
+  document.querySelector("#sync-gaccount-key-pass")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.googleKeyDraft = (ev.currentTarget as HTMLInputElement).value;
+  });
+
+  document.querySelector("#sync-gaccount-signout-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.googleSyncBusy) return;
+    cur.googleSyncBusy = true;
+    cur.error = undefined;
+    render();
+    try {
+      const result = await invoke<ManagerSnapshot>("disconnect_google_account");
+      if (modal === cur) {
+        const googleAdvancedOpen = cur.googleAdvancedOpen;
+        snapshot = result;
+        syncCloudModalDrafts(cur, result);
+        cur.googleAdvancedOpen = googleAdvancedOpen;
+        cur.googleNeedsPassphrase = false;
+        cur.webdavHint = t("已登出 Google 账号，这台电脑上的资料保留不动");
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.googleSyncBusy = false;
+        render();
+      }
+    }
+  });
+
+  document.querySelector("#sync-gaccount-key-custom-btn")?.addEventListener("click", () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.googleSyncBusy) return;
+    cur.googleKeyEdit = true;
+    cur.googleAdvancedOpen = true;
+    render();
+  });
+
+  document.querySelector("#sync-gaccount-key-apply-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.googleSyncBusy) return;
+    const passphrase = cur.googleKeyDraft ?? "";
+    if (!passphrase) {
+      cur.error = t("请先输入口令");
+      render();
+      return;
+    }
+    cur.googleSyncBusy = true;
+    cur.error = undefined;
+    render();
+    try {
+      const result = await invoke<ManagerSnapshot>("set_google_account_key_mode", {
+        mode: "custom",
+        passphrase,
+      });
+      if (modal === cur) {
+        snapshot = result;
+        syncCloudModalDrafts(cur, result);
+        cur.googleKeyEdit = false;
+        cur.googleKeyDraft = "";
+        cur.googleAdvancedOpen = true;
+        cur.webdavHint = t("已改用自定义口令");
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.googleSyncBusy = false;
+        render();
+      }
+    }
+  });
+
+  document.querySelector("#sync-gaccount-key-auto-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.googleSyncBusy) return;
+    cur.googleSyncBusy = true;
+    cur.error = undefined;
+    render();
+    try {
+      const result = await invoke<ManagerSnapshot>("set_google_account_key_mode", {
+        mode: "auto",
+        passphrase: null,
+      });
+      if (modal === cur) {
+        snapshot = result;
+        syncCloudModalDrafts(cur, result);
+        cur.googleKeyEdit = false;
+        cur.googleKeyDraft = "";
+        cur.googleAdvancedOpen = true;
+        cur.webdavHint = t("已改回由 Google 账号保管密钥");
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.googleSyncBusy = false;
+        render();
+      }
+    }
+  });
+
+  document.querySelector("#sync-gaccount-advanced")?.addEventListener("toggle", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.googleAdvancedOpen = (ev.currentTarget as HTMLDetailsElement).open;
   });
 
   document.querySelector("#sync-webdav-test-btn")?.addEventListener("click", async () => {

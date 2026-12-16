@@ -744,9 +744,12 @@ export interface ScanQrResult {
   cancelled: boolean;
 }
 
-export interface GoogleDriveLoginResult {
-  refreshToken: string;
+export interface GoogleAccountConnectResult {
+  snapshot: ManagerSnapshot;
   account: string;
+  outcome: "restored" | "created" | "needs_passphrase";
+  summary?: SyncImportSummary | null;
+  accountCount: number;
 }
 
 export interface CloudSyncTestResult {
