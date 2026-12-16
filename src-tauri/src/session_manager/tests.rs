@@ -573,6 +573,58 @@
 
   #[cfg(desktop)]
   #[tokio::test]
+  async fn external_agent_timeout_is_kept_cleared_and_clamped() {
+    let temp_dir = std::env::temp_dir().join(format!("maam-ext-timeout-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let mgr = SessionManager::new(temp_dir.clone());
+    let save = |id: Option<String>, timeout: Option<u32>| {
+      mgr.upsert_external_agent(
+        id,
+        ExternalAgentKind::LocalCli,
+        "ClaudeCLI".to_string(),
+        String::new(),
+        String::new(),
+        String::new(),
+        "claude".to_string(),
+        vec!["-p".to_string()],
+        None,
+        None,
+        None,
+        None,
+        timeout,
+      )
+    };
+
+    let created = save(None, None).await.expect("create cli agent");
+    let agent = &created.external_agents[0];
+    let id = agent.id.clone();
+    assert_eq!(agent.timeout_secs, None);
+    assert_eq!(agent.effective_timeout_secs(), 600);
+
+    let set = save(Some(id.clone()), Some(1800)).await.expect("set timeout");
+    assert_eq!(set.external_agents.len(), 1);
+    assert_eq!(set.external_agents[0].timeout_secs, Some(1800));
+    assert_eq!(set.external_agents[0].effective_timeout_secs(), 1800);
+
+    // A caller that does not send the setting leaves it alone.
+    let kept = save(Some(id.clone()), None).await.expect("save without timeout");
+    assert_eq!(kept.external_agents[0].timeout_secs, Some(1800));
+
+    let clamped_low = save(Some(id.clone()), Some(5)).await.expect("too small");
+    assert_eq!(clamped_low.external_agents[0].timeout_secs, Some(30));
+    let clamped_high = save(Some(id.clone()), Some(999_999)).await.expect("too large");
+    assert_eq!(clamped_high.external_agents[0].timeout_secs, Some(7200));
+
+    let cleared = save(Some(id), Some(0)).await.expect("clear timeout");
+    assert_eq!(cleared.external_agents[0].timeout_secs, None);
+    assert_eq!(cleared.external_agents[0].effective_timeout_secs(), 600);
+
+    let json = serde_json::to_value(&cleared.external_agents[0]).unwrap();
+    assert!(json.get("timeoutSecs").is_none());
+    let _ = std::fs::remove_dir_all(&temp_dir);
+  }
+
+  #[tokio::test]
   async fn hybrid_external_agents_a2a_anti_loop_and_thread_bindings() {
     let temp_dir = std::env::temp_dir().join(format!("maam-hybrid-group-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&temp_dir).unwrap();
@@ -592,6 +644,7 @@
         Some("deepseek".to_string()),
         Some(false),
         Some(false),
+        None,
       )
       .await
       .expect("create api agent");
@@ -608,6 +661,7 @@
         String::new(),
         "claude".to_string(),
         vec!["-p".to_string()],
+        None,
         None,
         None,
         None,

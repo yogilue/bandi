@@ -454,6 +454,7 @@ export interface ExternalAgentRecord {
   enableComputerUse?: boolean;
   hostDeviceId?: string | null;
   hostDeviceName?: string | null;
+  timeoutSecs?: number | null;
 }
 
 export interface SiteAdapterConfig {

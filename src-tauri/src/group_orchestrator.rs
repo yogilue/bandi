@@ -46,6 +46,30 @@ struct DispatchItem {
 
 const MAX_DISPATCHES_PER_ROUND: usize = 6;
 
+const WORKER_GOAL_LIMIT: usize = 1200;
+const WORKER_TASK_LIMIT: usize = 3000;
+const SYNTHESIS_GOAL_LIMIT: usize = 1000;
+const SYNTHESIS_REPLY_LIMIT: usize = 2800;
+
+/// Keeps the first `limit` characters. When something is cut off, the text says so, so that whoever
+/// reads the prompt knows the content is incomplete instead of taking it for the whole.
+fn clip_with_notice(text: &str, limit: usize) -> String {
+  let trimmed = text.trim();
+  let total = trimmed.chars().count();
+  if total <= limit {
+    return trimmed.to_string();
+  }
+  let kept: String = trimmed.chars().take(limit).collect();
+  format!("{kept}\n（以上只是前 {limit} 字，原文共 {total} 字，后面的内容没有包含在内）")
+}
+
+/// Told to every member that receives a task: only the start of the reply reaches the synthesis step.
+fn worker_reply_length_hint() -> String {
+  format!(
+    "请注意：你的回复交回去整合时只会保留前 {SYNTHESIS_REPLY_LIMIT} 字，请把结论和关键内容放在最前面。如果完整内容更长，而且你是在用户的电脑上运行、可以写入本机文件（例如命令行工具），请把完整内容保存成文件，并在回复里写出文件路径和内容摘要。"
+  )
+}
+
 pub fn slot_label(index: usize) -> String {
   if index < 26 {
     ((b'A' + index as u8) as char).to_string()
@@ -136,15 +160,16 @@ pub fn build_worker_task_instruction(
   subtask: &str,
   is_hark: bool,
 ) -> String {
-  let goal_clip: String = user_goal.trim().chars().take(1200).collect();
-  let task_clip: String = subtask.trim().chars().take(3000).collect();
+  let goal_clip = clip_with_notice(user_goal, WORKER_GOAL_LIMIT);
+  let task_clip = clip_with_notice(subtask, WORKER_TASK_LIMIT);
+  let length_hint = worker_reply_length_hint();
   if is_hark {
     format!(
-      "整体需求：\n{goal_clip}\n\n请你重点完成下面这一部分任务：\n{task_clip}\n\n请直接输出完整、清晰的结果。"
+      "整体需求：\n{goal_clip}\n\n请你重点完成下面这一部分任务：\n{task_clip}\n\n请直接输出完整、清晰的结果。\n\n{length_hint}"
     )
   } else {
     format!(
-      "整体目标：\n{goal_clip}\n\n你负责的专项子任务：\n{task_clip}\n\n请专注完成你的子任务并给出清晰、完整的结果。"
+      "整体目标：\n{goal_clip}\n\n你负责的专项子任务：\n{task_clip}\n\n请专注完成你的子任务并给出清晰、完整的结果。\n\n{length_hint}"
     )
   }
 }
@@ -156,7 +181,7 @@ pub fn build_commander_synthesis_instruction(
   results: &[(String, String, Result<String, String>)],
   is_hark: bool,
 ) -> String {
-  let goal_clip: String = user_goal.trim().chars().take(1000).collect();
+  let goal_clip = clip_with_notice(user_goal, SYNTHESIS_GOAL_LIMIT);
   let mut parts = Vec::with_capacity(results.len());
   for (slot, label, res) in results {
     let header = if is_hark {
@@ -171,7 +196,7 @@ pub fn build_commander_synthesis_instruction(
     };
     match res {
       Ok(txt) => {
-        let body: String = txt.trim().chars().take(2800).collect();
+        let body = clip_with_notice(txt, SYNTHESIS_REPLY_LIMIT);
         parts.push(format!("{header}\n{body}"));
       }
       Err(err) => {
@@ -880,5 +905,52 @@ mod tests {
       out,
       "安排如下：\n@brave.heart.jie@gmail.com(Muse): 负责框架\n@小李：负责文档\n请@brave.heart.jie@gmail.com(Muse)注意保留 @API 和 user@A.com 原样。"
     );
+  }
+
+  #[test]
+  fn clip_with_notice_marks_only_cut_text() {
+    assert_eq!(clip_with_notice("  短内容  ", 10), "短内容");
+    let exact = "字".repeat(10);
+    assert_eq!(clip_with_notice(&exact, 10), exact);
+    let long = "字".repeat(25);
+    let clipped = clip_with_notice(&long, 10);
+    assert!(clipped.starts_with(&"字".repeat(10)));
+    assert!(!clipped.starts_with(&"字".repeat(11)));
+    assert!(clipped.contains("前 10 字"));
+    assert!(clipped.contains("原文共 25 字"));
+  }
+
+  #[test]
+  fn synthesis_instruction_says_when_a_reply_was_cut() {
+    let long_reply = "甲".repeat(SYNTHESIS_REPLY_LIMIT + 500);
+    let results = vec![
+      ("A".to_string(), "写手".to_string(), Ok(long_reply)),
+      ("B".to_string(), "校对".to_string(), Ok("很短的回复".to_string())),
+      ("C".to_string(), "画图".to_string(), Err("超时".to_string())),
+    ];
+    for is_hark in [false, true] {
+      let prompt = build_commander_synthesis_instruction(1, 2, "做一支影片", &results, is_hark);
+      assert_eq!(prompt.matches("后面的内容没有包含在内").count(), 1);
+      assert!(prompt.contains(&format!("原文共 {} 字", SYNTHESIS_REPLY_LIMIT + 500)));
+      assert!(prompt.contains("很短的回复"));
+      assert!(prompt.contains("[执行失败: 超时]"));
+    }
+  }
+
+  #[test]
+  fn worker_instruction_states_the_reply_limit_without_hark_jargon() {
+    for is_hark in [false, true] {
+      let prompt = build_worker_task_instruction("统筹", "做一支影片", "写第一幕旁白", is_hark);
+      assert!(prompt.contains("写第一幕旁白"));
+      assert!(prompt.contains(&format!("前 {SYNTHESIS_REPLY_LIMIT} 字")));
+      assert!(!prompt.contains("没有包含在内"));
+    }
+    let hark = build_worker_task_instruction("统筹", "目标", "任务", true);
+    for word in ["群聊", "指挥官", "派单", "调度", "dispatch"] {
+      assert!(!hark.contains(word));
+    }
+    let long_task = "乙".repeat(WORKER_TASK_LIMIT + 1);
+    let prompt = build_worker_task_instruction("统筹", "目标", &long_task, false);
+    assert!(prompt.contains(&format!("原文共 {} 字", WORKER_TASK_LIMIT + 1)));
   }
 }

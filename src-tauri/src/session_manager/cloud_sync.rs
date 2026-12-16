@@ -801,8 +801,10 @@ impl SessionManager {
               .host_device_name
               .map(|s| s.trim().to_string())
               .filter(|s| !s.is_empty()),
+            timeout_secs: crate::storage::normalize_external_agent_timeout(ext.timeout_secs),
           }
         } else {
+          let incoming_timeout = crate::storage::normalize_external_agent_timeout(ext.timeout_secs);
           let Ok(mut norm) = group_transport::normalize_external_agent_input(
             Some(ext.id.as_str()),
             ext.kind,
@@ -823,6 +825,7 @@ impl SessionManager {
           if !crate::protocol_client::is_safe_public_url(&norm.base_url, true) {
             continue;
           }
+          norm.timeout_secs = incoming_timeout;
           if norm.requires_host_binding() {
             norm.host_device_id = ext
               .host_device_id

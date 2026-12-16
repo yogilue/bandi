@@ -871,9 +871,33 @@ pub struct ExternalAgentRecord {
   pub host_device_id: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub host_device_name: Option<String>,
+  /// How long one reply from this member may take, in seconds. `None`: the default for its kind.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub timeout_secs: Option<u32>,
+}
+
+pub const EXTERNAL_AGENT_TIMEOUT_MIN_SECS: u32 = 30;
+pub const EXTERNAL_AGENT_TIMEOUT_MAX_SECS: u32 = 7200;
+/// A local CLI (Claude Code, Codex...) often edits files or runs commands, so it gets longer by default.
+pub const EXTERNAL_AGENT_CLI_DEFAULT_TIMEOUT_SECS: u32 = 600;
+pub const EXTERNAL_AGENT_API_DEFAULT_TIMEOUT_SECS: u32 = 120;
+
+/// `None` or 0 means "use the default"; anything else is kept within the allowed range.
+pub fn normalize_external_agent_timeout(raw: Option<u32>) -> Option<u32> {
+  raw
+    .filter(|secs| *secs > 0)
+    .map(|secs| secs.clamp(EXTERNAL_AGENT_TIMEOUT_MIN_SECS, EXTERNAL_AGENT_TIMEOUT_MAX_SECS))
 }
 
 impl ExternalAgentRecord {
+  pub fn effective_timeout_secs(&self) -> u64 {
+    let default = match self.kind {
+      ExternalAgentKind::LocalCli => EXTERNAL_AGENT_CLI_DEFAULT_TIMEOUT_SECS,
+      ExternalAgentKind::OpenaiApi => EXTERNAL_AGENT_API_DEFAULT_TIMEOUT_SECS,
+    };
+    u64::from(normalize_external_agent_timeout(self.timeout_secs).unwrap_or(default))
+  }
+
   pub fn is_local_only_endpoint(base_url: &str) -> bool {
     let raw = base_url.trim();
     if raw.is_empty() {
@@ -2304,6 +2328,13 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+      let timeout_secs = normalize_external_agent_timeout(
+        ext_obj
+          .get("timeoutSecs")
+          .or_else(|| ext_obj.get("timeout_secs"))
+          .and_then(|v| v.as_u64())
+          .map(|secs| u32::try_from(secs).unwrap_or(u32::MAX)),
+      );
       external_agents.push(ExternalAgentRecord {
         id: ext_id,
         kind,
@@ -2320,6 +2351,7 @@ fn migrate_from_value(root: impl std::borrow::Borrow<Value>) -> Result<(Accounts
         enable_computer_use,
         host_device_id,
         host_device_name,
+        timeout_secs,
       });
     }
   }

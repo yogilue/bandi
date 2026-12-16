@@ -30,6 +30,12 @@ Added: a new default interface look called 「簡潔」 (solid light-grey backgr
 Changed: after the Windows installer closes the running program, it waits up to about 15 seconds for the program file to be released before writing the new one (`src-tauri/nsis/zh-tw-fork-hooks.nsh`, one hook line in `src-tauri/nsis/installer.nsi`).
 Windows 安裝程式關閉執行中的程式後，會等程式檔被釋放（最多約 15 秒）再寫入新檔。
 
+Changed (yogilue/bandi, on top of tina544/bandi): the macOS disk image is created with an explicit size (`.github/workflows/release-zh-tw.yml`).
+（yogilue/bandi 在 tina544/bandi 之上的修改）macOS 磁碟映像改為指定大小建立。
+
+Changed (yogilue/bandi): group and desktop-control fixes from a code review. Each API or local CLI member has its own reply time limit (30 to 7200 seconds; default 600 for a local CLI, was 120; default 120 for an API member, unchanged). The desktop file tool refuses to read or list credential locations, including this app's own data folder except `media_cache`. Background page fetches need approval like other high-risk tools. Text cut for the commander is marked as cut, and members are told the length limit. Files: `src-tauri/src/storage.rs`, `src-tauri/src/group_transport.rs`, `src-tauri/src/group_orchestrator.rs`, `src-tauri/src/desktop_tools.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/session_manager/group_chat.rs`, `src-tauri/src/session_manager/cloud_sync.rs`, `src-tauri/src/session_manager/tests.rs`, `src/main.ts`, `src/types.ts`, `src/locales/en.ts`, `src/locales/zh-TW.ts` (regenerated).
+（yogilue/bandi）依程式碼審核修改群聊與電腦操控：API 與本機 CLI 成員可以各自設定回覆時限（30 到 7200 秒；本機 CLI 預設 600 秒，原本是 120 秒；API 成員預設仍是 120 秒）。電腦操控的檔案工具拒絕讀取或列出憑證位置，包含本程式自己的資料夾（`media_cache` 除外）。背景抓取網頁和其他高風險工具一樣需要審批。交給指揮官的內容被截斷時會標明，並事先告訴成員長度上限。
+
 Not included: upstream's private extension module is not part of the public source, so builds of this fork do not have it.
 上游未公開的付費模組不在公開原始碼內，本修改版的建置不包含此模組。
 

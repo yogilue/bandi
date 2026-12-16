@@ -93,6 +93,7 @@ pub fn normalize_external_agent_input(
         enable_computer_use,
         host_device_id: None,
         host_device_name: None,
+        timeout_secs: None,
       })
     }
     ExternalAgentKind::LocalCli => {
@@ -132,6 +133,7 @@ pub fn normalize_external_agent_input(
         enable_computer_use: false,
         host_device_id: None,
         host_device_name: None,
+        timeout_secs: None,
       })
     }
   }
@@ -387,7 +389,7 @@ where
   let endpoint = build_openai_endpoint(&agent.base_url);
   let client = crate::platform::new_reqwest_client_builder()
     .connect_timeout(Duration::from_secs(15))
-    .timeout(Duration::from_secs(120))
+    .timeout(Duration::from_secs(agent.effective_timeout_secs()))
     .build()
     .map_err(|e| format!("初始化 API HTTP 客户端失败: {e}"))?;
 
@@ -576,7 +578,7 @@ where
   let endpoint = build_openai_endpoint(&agent.base_url);
   let client = crate::platform::new_reqwest_client_builder()
     .connect_timeout(Duration::from_secs(15))
-    .timeout(Duration::from_secs(120))
+    .timeout(Duration::from_secs(agent.effective_timeout_secs()))
     .build()
     .map_err(|e| format!("初始化 API HTTP 客户端失败: {e}"))?;
 
@@ -1140,6 +1142,8 @@ pub async fn execute_local_cli_turn<F>(
 where
   F: FnMut(String),
 {
+  let timeout_secs = agent.effective_timeout_secs();
+  let timeout_message = format!("本地 CLI 执行超时（{timeout_secs} 秒）");
   let (final_args, stdin_payload) = build_cli_args_and_stdin(&agent.args, full_prompt);
   let mut cmd = Command::new(&agent.command);
   cmd.args(&final_args);
@@ -1224,6 +1228,7 @@ where
   let (kill_tx, kill_rx) = std::sync::mpsc::channel::<()>();
   let tx_done = tx.clone();
   drop(tx);
+  let killed_message = timeout_message.clone();
   std::thread::spawn(move || {
     loop {
       match child.try_wait() {
@@ -1235,9 +1240,7 @@ where
           if kill_rx.try_recv().is_ok() {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = tx_done.send(CliStreamEvent::Finished(Err(
-              "本地 CLI 执行超时（120 秒）".to_string(),
-            )));
+            let _ = tx_done.send(CliStreamEvent::Finished(Err(killed_message.clone())));
             return;
           }
           std::thread::sleep(Duration::from_millis(80));
@@ -1258,13 +1261,13 @@ where
   let mut last_emit = Instant::now()
     .checked_sub(Duration::from_secs(1))
     .unwrap_or_else(Instant::now);
-  let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
 
   loop {
     let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remain.is_zero() {
       let _ = kill_tx.send(());
-      return Err("本地 CLI 执行超时（120 秒）".to_string());
+      return Err(timeout_message.clone());
     }
     match tokio::time::timeout(remain, rx.recv()).await {
       Ok(Some(CliStreamEvent::Stdout(chunk))) => {
@@ -1285,7 +1288,7 @@ where
       Ok(None) => break,
       Err(_) => {
         let _ = kill_tx.send(());
-        return Err("本地 CLI 执行超时（120 秒）".to_string());
+        return Err(timeout_message.clone());
       }
     }
   }

@@ -327,6 +327,7 @@ type ModalMode =
       commandDraft: string;
       argsDraft: string;
       workdirDraft: string;
+      timeoutDraft: string;
       providerPresetDraft: string;
       supportsVisionDraft: boolean;
       enableComputerUseDraft: boolean;
@@ -4595,6 +4596,7 @@ function renderDesktopDetailDrawer(
                 : `<div class="wx-drawer-kv"><span>${tHtml("命令")}</span><strong>${escapeHtml(ext.command)}</strong></div>
                    <div class="wx-drawer-kv"><span>${tHtml("工作目录")}</span><strong>${escapeHtml(ext.workdir || t("默认"))}</strong></div>`
             }
+            <div class="wx-drawer-kv"><span>${tHtml("回复时限")}</span><strong>${ext.timeoutSecs ? tHtml("{0} 秒", ext.timeoutSecs) : tHtml("默认")}</strong></div>
           </div>
           <div class="wx-drawer-section-title">${tHtml("智能体操作")}</div>
           <div class="wx-drawer-actions">
@@ -8352,6 +8354,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         `
         : "";
 
+    const timeoutInputHtml = `
+          <input id="ext-agent-timeout-input" class="modal-input" type="number" inputmode="numeric" min="30" max="7200" step="1" placeholder="${tHtml("单次回复时限（秒，选填；留空为默认：CLI 600 秒、API 120 秒）")}" value="${escapeHtml(eModal.timeoutDraft)}" ${saving ? "disabled" : ""} />
+        `;
+
     const fieldsHtml =
       eModal.formKind === "openai_api"
         ? `
@@ -8374,11 +8380,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               </label>
             ` : ""}
           </div>
+          ${timeoutInputHtml}
         `
         : `
           <input id="ext-agent-cmd-input" class="modal-input" maxlength="260" placeholder="${tHtml("CLI 命令（例如 claude / codex / gemini）")}" value="${escapeHtml(eModal.commandDraft)}" ${saving ? "disabled" : ""} />
           <input id="ext-agent-args-input" class="modal-input" maxlength="400" placeholder="${tHtml("命令参数，空格分隔（例如 -p 或 exec {prompt}；无 {prompt} 时走 stdin）")}" value="${escapeHtml(eModal.argsDraft)}" ${saving ? "disabled" : ""} />
           <input id="ext-agent-workdir-input" class="modal-input" maxlength="260" placeholder="${tHtml("工作目录（选填，例如 /Users/name/project）")}" value="${escapeHtml(eModal.workdirDraft)}" ${saving ? "disabled" : ""} />
+          ${timeoutInputHtml}
         `;
 
     return `
@@ -11766,6 +11774,7 @@ async function openExternalAgentsModal(editAgent?: ExternalAgentRecord): Promise
     commandDraft: editAgent?.command ?? "",
     argsDraft: editAgent ? editAgent.args.join(" ") : "",
     workdirDraft: editAgent?.workdir ?? "",
+    timeoutDraft: editAgent?.timeoutSecs ? String(editAgent.timeoutSecs) : "",
     providerPresetDraft: editAgent?.providerPreset ?? "",
     supportsVisionDraft: Boolean(editAgent?.supportsVision),
     enableComputerUseDraft: Boolean(editAgent?.enableComputerUse),
@@ -13074,6 +13083,7 @@ function render(): void {
     "ext-agent-cmd-input",
     "ext-agent-args-input",
     "ext-agent-workdir-input",
+    "ext-agent-timeout-input",
     "group-chat-input",
     "group-search-input",
     "cue-direct-input",
@@ -21128,6 +21138,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.commandDraft = ext.command;
       modal.argsDraft = ext.args.join(" ");
       modal.workdirDraft = ext.workdir ?? "";
+      modal.timeoutDraft = ext.timeoutSecs ? String(ext.timeoutSecs) : "";
       modal.providerPresetDraft = ext.providerPreset ?? "";
       modal.supportsVisionDraft = Boolean(ext.supportsVision);
       modal.enableComputerUseDraft = Boolean(ext.enableComputerUse);
@@ -21157,6 +21168,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           currentModal.commandDraft = "";
           currentModal.argsDraft = "";
           currentModal.workdirDraft = "";
+          currentModal.timeoutDraft = "";
         }
       } finally {
         currentModal.saving = false;
@@ -21175,6 +21187,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.commandDraft = "";
     modal.argsDraft = "";
     modal.workdirDraft = "";
+    modal.timeoutDraft = "";
     modal.error = undefined;
     render();
   });
@@ -21188,7 +21201,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document
     .querySelectorAll<HTMLInputElement>(
-      "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input"
+      "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input, #ext-agent-timeout-input"
     )
     .forEach((input) => {
       input.addEventListener("input", () => {
@@ -21200,6 +21213,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         else if (input.id === "ext-agent-cmd-input") modal.commandDraft = input.value;
         else if (input.id === "ext-agent-args-input") modal.argsDraft = input.value;
         else if (input.id === "ext-agent-workdir-input") modal.workdirDraft = input.value;
+        else if (input.id === "ext-agent-timeout-input") modal.timeoutDraft = input.value;
         if (modal.error) {
           modal.error = undefined;
           document.querySelector("#modal-error-box")?.remove();
@@ -21210,6 +21224,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#ext-agent-save-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "external-agents" || modal.saving) return;
     const currentModal = modal;
+    // Empty means "use the default"; the backend treats 0 the same way.
+    const timeoutRaw = currentModal.timeoutDraft.trim();
+    const timeoutSecs = timeoutRaw === "" ? 0 : Number(timeoutRaw);
+    if (!Number.isInteger(timeoutSecs) || (timeoutRaw !== "" && (timeoutSecs < 30 || timeoutSecs > 7200))) {
+      currentModal.error = t("回复时限请填写 30 到 7200 之间的整数秒数，或留空使用默认值");
+      render();
+      return;
+    }
     currentModal.saving = true;
     currentModal.error = undefined;
     render();
@@ -21230,6 +21252,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         providerPreset: currentModal.providerPresetDraft || null,
         supportsVision: currentModal.supportsVisionDraft,
         enableComputerUse: currentModal.enableComputerUseDraft,
+        timeoutSecs,
       });
       if (saved && modal === currentModal) {
         currentModal.editingId = null;
@@ -21240,6 +21263,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         currentModal.commandDraft = "";
         currentModal.argsDraft = "";
         currentModal.workdirDraft = "";
+        currentModal.timeoutDraft = "";
         currentModal.providerPresetDraft = "";
         currentModal.supportsVisionDraft = false;
         currentModal.enableComputerUseDraft = false;

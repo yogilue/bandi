@@ -1008,6 +1008,7 @@ impl SessionManager {
     provider_preset: Option<String>,
     supports_vision: Option<bool>,
     enable_computer_use: Option<bool>,
+    timeout_secs: Option<u32>,
   ) -> Result<ManagerSnapshot, String> {
     let mut locked = self.inner.lock().await;
     let existing_pos = id
@@ -1031,6 +1032,11 @@ impl SessionManager {
       enable_computer_use.unwrap_or(false),
       created_at,
     )?;
+    // `None`: the caller does not manage this setting, so an existing value is kept. 0 clears it.
+    record.timeout_secs = match timeout_secs {
+      Some(secs) => crate::storage::normalize_external_agent_timeout(Some(secs)),
+      None => existing_pos.and_then(|pos| locked.store.external_agents[pos].timeout_secs),
+    };
 
     let local_dev_id = locked.store.settings.webdav.ensure_device_id();
     let existing_remote = existing_pos.and_then(|pos| {

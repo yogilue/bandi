@@ -971,6 +971,10 @@ pub fn desktop_tool_schemas() -> Vec<Value> {
   ]
 }
 
+/// The app identifier from `tauri.conf.json`; it names the app's folders under the user's
+/// Application Support, WebKit and Caches directories. Kept lower-case for comparison.
+const APP_DATA_IDENTIFIER: &str = "com.ldjx.accountmanager";
+
 pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str> {
   let components: Vec<String> = path
     .components()
@@ -988,6 +992,15 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
       ".docker" => return Some("Docker 凭据目录"),
       "keychains" => return Some("系统钥匙串目录"),
       _ => {}
+    }
+  }
+
+  // This app's own data (accounts database, per-account profiles with cookies and OAuth tokens,
+  // WebKit stores). Only `media_cache` stays readable: chat attachments are handed to the
+  // assistant as paths inside it.
+  if let Some(pos) = components.iter().position(|seg| seg == APP_DATA_IDENTIFIER) {
+    if components.get(pos + 1).map(String::as_str) != Some("media_cache") {
+      return Some("本应用的账号数据目录");
     }
   }
 
@@ -1036,9 +1049,17 @@ pub fn detect_sensitive_file_path(path: &std::path::Path) -> Option<&'static str
 #[cfg_attr(not(desktop), allow(dead_code))]
 pub fn classify_tool_risk(name: &str, args: &Value) -> DesktopToolRisk {
   match name {
-    "desktop_ui_tree"
-    | "desktop_screenshot"
-    | "desktop_browser" => DesktopToolRisk::ReadOnly,
+    "desktop_ui_tree" | "desktop_screenshot" => DesktopToolRisk::ReadOnly,
+    // A fetch sends a request to any public URL the model chooses, so it can carry data out
+    // (for example in the query string). It needs the same approval as other high-risk tools.
+    // A search only talks to the fixed search endpoint and stays read-only.
+    "desktop_browser" => {
+      if args.get("action").and_then(|v| v.as_str()) == Some("search") {
+        DesktopToolRisk::ReadOnly
+      } else {
+        DesktopToolRisk::HighRisk
+      }
+    }
     "desktop_send_file" => DesktopToolRisk::HighRisk,
     "desktop_clipboard" => {
       let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("read");
@@ -1959,6 +1980,17 @@ $title = if ($win) {{ [string]$win.Current.Name }} else {{ '' }}
           .filter(|s| !s.is_empty())
           .ok_or_else(|| "文件路径不能为空".to_string())?;
         let path = expand_user_path(raw_path);
+        if matches!(action, "read" | "list") {
+          // Reads run without approval in every mode, so credential locations are refused here,
+          // after resolving symlinks, the same way desktop_send_file refuses them.
+          let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+          if let Some(reason) = detect_sensitive_file_path(&canonical) {
+            return Err(format!(
+              "安全策略拒绝读取敏感凭据位置（{reason}）：{}",
+              canonical.display()
+            ));
+          }
+        }
         match action {
           "list" => {
             let rd = std::fs::read_dir(&path)
@@ -2697,6 +2729,14 @@ mod tests {
   fn classify_risk_matches_safety_policy() {
     assert_eq!(
       classify_tool_risk("desktop_browser", &json!({"action": "fetch", "url": "https://example.com"})),
+      DesktopToolRisk::HighRisk
+    );
+    assert_eq!(
+      classify_tool_risk("desktop_browser", &json!({"url": "https://example.com"})),
+      DesktopToolRisk::HighRisk
+    );
+    assert_eq!(
+      classify_tool_risk("desktop_browser", &json!({"action": "search", "query": "rust"})),
       DesktopToolRisk::ReadOnly
     );
     assert_eq!(
@@ -2797,5 +2837,91 @@ mod tests {
     assert_eq!(next_chat_desktop_step(key, 0), Some(1));
     assert_eq!(next_chat_desktop_step(key, 0), Some(2));
     assert_eq!(next_chat_desktop_step(key, 0), Some(3));
+  }
+
+  #[test]
+  fn app_data_identifier_matches_tauri_config() {
+    let config: Value = serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+    assert_eq!(
+      config["identifier"].as_str().map(str::to_ascii_lowercase).as_deref(),
+      Some(APP_DATA_IDENTIFIER)
+    );
+  }
+
+  #[test]
+  fn sensitive_path_check_covers_app_data_but_not_media_cache() {
+    use std::path::Path;
+    let base = "/Users/me/Library/Application Support/com.ldjx.accountmanager";
+    for blocked in [
+      base.to_string(),
+      format!("{base}/accounts.db"),
+      format!("{base}/accounts.db-wal"),
+      format!("{base}/profiles/0f8fad5b-d9cb-469f-a165-70867728950e/dot_oauth.json"),
+      "/Users/me/Library/WebKit/com.ldjx.accountmanager/WebsiteDataStore/x/Cookies.binarycookies".to_string(),
+      "/c/Users/me/AppData/Roaming/COM.LDJX.AccountManager/accounts.db".to_string(),
+    ] {
+      assert!(
+        detect_sensitive_file_path(Path::new(&blocked)).is_some(),
+        "should be refused: {blocked}"
+      );
+    }
+    for allowed in [
+      format!("{base}/media_cache/abc123.png"),
+      format!("{base}/media_cache"),
+      "/Users/me/Documents/notes.md".to_string(),
+      "/Users/me/projects/com.ldjx.accountmanager.md".to_string(),
+    ] {
+      assert!(
+        detect_sensitive_file_path(Path::new(&allowed)).is_none(),
+        "should stay readable: {allowed}"
+      );
+    }
+    assert!(detect_sensitive_file_path(Path::new("/Users/me/.ssh/config")).is_some());
+    assert!(detect_sensitive_file_path(Path::new("/Users/me/app/.env")).is_some());
+    assert!(detect_sensitive_file_path(Path::new("/Users/me/app/.env.example")).is_none());
+  }
+
+  #[cfg(all(desktop, unix))]
+  #[tokio::test]
+  async fn file_tool_refuses_credential_locations_and_reads_ordinary_files() {
+    let dir = std::env::temp_dir().join(format!(
+      "maam-file-guard-{}-{}",
+      std::process::id(),
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+    ));
+    let secret_dir = dir.join(".ssh");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(secret_dir.join("config"), "Host example").unwrap();
+    std::fs::write(dir.join("notes.txt"), "hello").unwrap();
+    std::os::unix::fs::symlink(secret_dir.join("config"), dir.join("innocent.txt")).unwrap();
+
+    let settings = ComputerUseSettings::default();
+    let run = |action: &str, path: &std::path::Path| {
+      let args = json!({ "action": action, "path": path.to_string_lossy() });
+      let settings = settings.clone();
+      async move { execute_desktop_tool("desktop_file", &args, &settings).await }
+    };
+
+    let ok = run("read", &dir.join("notes.txt")).await.expect("ordinary file");
+    assert_eq!(ok.text, "hello");
+    let listing = run("list", &dir).await.expect("ordinary folder");
+    assert!(listing.text.contains("notes.txt"));
+
+    for (action, path) in [
+      ("read", secret_dir.join("config")),
+      ("list", secret_dir.clone()),
+      // a link with a harmless name must not get around the check
+      ("read", dir.join("innocent.txt")),
+    ] {
+      let err = match run(action, &path).await {
+        Ok(_) => panic!("{action} of {} should be refused", path.display()),
+        Err(err) => err,
+      };
+      assert!(err.contains("安全策略拒绝读取"), "unexpected error: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
   }
 }
