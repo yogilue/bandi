@@ -697,6 +697,10 @@ Section Install
 
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
+  !ifmacrodef FORK_WaitForProgramFile
+    !insertmacro FORK_WaitForProgramFile
+  !endif
+
   ${If} ${FileExists} "$INSTDIR\sing-box.exe"
     nsExec::ExecToLog 'powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -Command "Get-Process -Name sing-box -ErrorAction SilentlyContinue | Where-Object { $$_.Path -ieq $\'$INSTDIR\sing-box.exe$\' } | Stop-Process -Force -ErrorAction SilentlyContinue"'
     Sleep 300

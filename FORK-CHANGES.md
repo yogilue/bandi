@@ -21,6 +21,12 @@ Added: custom Traditional Chinese installer messages in `src-tauri/nsis/TradChin
 Changed: the updater follows the releases of the repository the build came from instead of upstream (`src-tauri/src/updater.rs`, `src-tauri/build.rs`), and a secrets-free release workflow for Windows and macOS (`.github/workflows/release-zh-tw.yml`).
 更新功能改為只跟隨建置來源倉庫的發布，並加入不需金鑰的 Windows 與 macOS 發布流程。
 
+Added: a new default interface look called 「簡潔」 (solid light-grey background, white panels with thin borders, one accent colour, no colourful gradient and no blur); the original look remains unchanged as 「玻璃」, selectable in 設定 →「外觀」→「介面風格」 (two buttons: 「簡潔」「玻璃」). Files: `src/bandi-theme.css` (new; every rule is scoped to the new look), `src/main.ts`, `src/types.ts`, `src/locales/en.ts`.
+加入新的預設介面樣式「簡潔」（純色淺灰背景、白色面板加細邊框、一個強調色，沒有彩色漸層，也沒有模糊）；原來的樣式不變，保留為「玻璃」，在設定 →「外觀」→「介面風格」切換（兩個按鈕：「簡潔」「玻璃」）。檔案：`src/bandi-theme.css`（新檔案；每條規則都只作用在新樣式）、`src/main.ts`、`src/types.ts`、`src/locales/en.ts`。
+
+Changed: after the Windows installer closes the running program, it waits up to about 15 seconds for the program file to be released before writing the new one (`src-tauri/nsis/zh-tw-fork-hooks.nsh`, one hook line in `src-tauri/nsis/installer.nsi`).
+Windows 安裝程式關閉執行中的程式後，會等程式檔被釋放（最多約 15 秒）再寫入新檔。
+
 Not included: upstream's private extension module is not part of the public source, so builds of this fork do not have it.
 上游未公開的付費模組不在公開原始碼內，本修改版的建置不包含此模組。
 

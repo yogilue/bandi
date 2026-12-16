@@ -69,3 +69,30 @@
   Pop $1
   Pop $0
 !macroend
+
+; After the installer has asked the running program to close, Windows can keep the program
+; file locked for a moment (the process is still exiting, or a virus scanner is reading the
+; file). Writing the new program file at that moment fails with "cannot open file for
+; writing". Wait until the file can be opened for writing, for at most about 15 seconds;
+; after that the installer carries on and reports the problem in its usual way.
+!macro FORK_WaitForProgramFile
+  Push $R8
+  Push $R9
+  StrCpy $R9 0
+  fork_wait_program_file_loop:
+    IfFileExists "$INSTDIR\${MAINBINARYNAME}.exe" 0 fork_wait_program_file_done
+    ClearErrors
+    FileOpen $R8 "$INSTDIR\${MAINBINARYNAME}.exe" a
+    IfErrors fork_wait_program_file_locked
+    FileClose $R8
+    Goto fork_wait_program_file_done
+  fork_wait_program_file_locked:
+    IntOp $R9 $R9 + 1
+    IntCmp $R9 30 fork_wait_program_file_done 0 fork_wait_program_file_done
+    Sleep 500
+    Goto fork_wait_program_file_loop
+  fork_wait_program_file_done:
+  ClearErrors
+  Pop $R9
+  Pop $R8
+!macroend
