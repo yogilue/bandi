@@ -8,7 +8,7 @@
 
 1. 到 GitHub 的「Actions」頁面，選「Release (zh-TW fork)」，按「Run workflow」。如果頁面上顯示工作流程被停用的提示，先按一次啟用。
 2. 輸入 `revision`：下一個還沒用過的正整數（第一次是 1）。`draft` 預設開啟，先不要關。`mac_runner` 用預設值就好。
-3. 流程會建置三個安裝檔（Windows 64 位元、Windows 32 位元、macOS 通用版），再建立發布。兩個 Windows 版各約 11 分鐘；Mac 版要看 GitHub 的機器排隊的情況。
+3. 流程會建置三個安裝檔（Windows 64 位元、Windows 32 位元、macOS 通用版），再建立發布。第一次發布時實際量到的時間：兩個 Windows 版各約 10 分鐘，Mac 版約 30 分鐘，整個流程大約半小時。
 4. `draft` 開啟時，建立的是草稿：只有維護者看得到，軟體內建的更新也不會看到它。下載草稿裡的安裝檔檢查過之後，在草稿上按「Publish release」才會公開。
 5. 草稿不要了就直接刪掉，同一個 `revision` 可以再用一次。
 
