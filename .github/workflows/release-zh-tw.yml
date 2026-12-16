@@ -168,33 +168,10 @@ jobs:
           app_name=$(basename "$app_path")
           COPYFILE_DISABLE=1 tar -czf "$macos_dir/account-manager-macos-universal.app.tar.gz" -C "$macos_dir" "$app_name"
 
-          dmg_stage="$RUNNER_TEMP/dmg-stage"
-          rm -rf "$dmg_stage" "$dmg_dir"
-          mkdir -p "$dmg_stage" "$dmg_dir"
-          cp -R "$app_path" "$dmg_stage/$app_name"
-          ln -s /Applications "$dmg_stage/Applications"
-          touch "$dmg_stage/.metadata_never_index"
-
-          dmg_out="$dmg_dir/account-manager-macos-universal.dmg"
-          # hdiutil's own size estimate for -srcfolder can come out too small for the universal app
-          # ("No space left on device" inside /Volumes/班底), so size the image explicitly:
-          # measured size + 30% + 50 MB.
-          stage_kb=$(du -sk "$dmg_stage" | cut -f1)
-          dmg_size_kb=$(( stage_kb * 13 / 10 + 51200 ))
-          echo "dmg stage: ${stage_kb} KB, image size: ${dmg_size_kb} KB"
-          ok=0
-          for attempt in 1 2 3 4 5; do
-            if hdiutil create -volname "班底" -srcfolder "$dmg_stage" -size "${dmg_size_kb}k" -ov -format UDZO "$dmg_out"; then
-              ok=1
-              break
-            fi
-            echo "hdiutil create failed on attempt $attempt, retrying..." >&2
-            sleep 5
-          done
-          if [ "$ok" -ne 1 ]; then
-            echo "Failed to create macOS DMG after 5 attempts" >&2
-            exit 1
-          fi
+          # The image size is set explicitly inside the script; see scripts/pack-macos-dmg.sh.
+          rm -rf "$dmg_dir"
+          mkdir -p "$dmg_dir"
+          bash scripts/pack-macos-dmg.sh "$app_path" "$dmg_dir/account-manager-macos-universal.dmg" "班底"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}

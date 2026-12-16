@@ -30,7 +30,7 @@ Added: a new default interface look called 「簡潔」 (solid light-grey backgr
 Changed: after the Windows installer closes the running program, it waits up to about 15 seconds for the program file to be released before writing the new one (`src-tauri/nsis/zh-tw-fork-hooks.nsh`, one hook line in `src-tauri/nsis/installer.nsi`).
 Windows 安裝程式關閉執行中的程式後，會等程式檔被釋放（最多約 15 秒）再寫入新檔。
 
-Changed (yogilue/bandi, on top of tina544/bandi): the macOS disk image is created with an explicit size (`.github/workflows/release-zh-tw.yml`).
+Changed (yogilue/bandi, on top of tina544/bandi): the macOS disk image is created with an explicit size by `scripts/pack-macos-dmg.sh`, called from `.github/workflows/release-zh-tw.yml`.
 （yogilue/bandi 在 tina544/bandi 之上的修改）macOS 磁碟映像改為指定大小建立。
 
 Changed (yogilue/bandi): group and desktop-control fixes from a code review. Each API or local CLI member has its own reply time limit (30 to 7200 seconds; default 600 for a local CLI, was 120; default 120 for an API member, unchanged). The desktop file tool refuses to read or list credential locations, including this app's own data folder except `media_cache`. Background page fetches need approval like other high-risk tools. Text cut for the commander is marked as cut, and members are told the length limit. Files: `src-tauri/src/storage.rs`, `src-tauri/src/group_transport.rs`, `src-tauri/src/group_orchestrator.rs`, `src-tauri/src/desktop_tools.rs`, `src-tauri/src/lib.rs`, `src-tauri/src/session_manager/group_chat.rs`, `src-tauri/src/session_manager/cloud_sync.rs`, `src-tauri/src/session_manager/tests.rs`, `src/main.ts`, `src/types.ts`, `src/locales/en.ts`, `src/locales/zh-TW.ts` (regenerated).
