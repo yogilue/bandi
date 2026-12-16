@@ -176,9 +176,15 @@ jobs:
           touch "$dmg_stage/.metadata_never_index"
 
           dmg_out="$dmg_dir/account-manager-macos-universal.dmg"
+          # hdiutil's own size estimate for -srcfolder can come out too small for the universal app
+          # ("No space left on device" inside /Volumes/班底), so size the image explicitly:
+          # measured size + 30% + 50 MB.
+          stage_kb=$(du -sk "$dmg_stage" | cut -f1)
+          dmg_size_kb=$(( stage_kb * 13 / 10 + 51200 ))
+          echo "dmg stage: ${stage_kb} KB, image size: ${dmg_size_kb} KB"
           ok=0
           for attempt in 1 2 3 4 5; do
-            if hdiutil create -volname "班底" -srcfolder "$dmg_stage" -ov -format UDZO "$dmg_out"; then
+            if hdiutil create -volname "班底" -srcfolder "$dmg_stage" -size "${dmg_size_kb}k" -ov -format UDZO "$dmg_out"; then
               ok=1
               break
             fi
