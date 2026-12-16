@@ -181,6 +181,8 @@ fn main() {
   println!("cargo:rerun-if-changed=src/extensions_local/mod.rs");
   println!("cargo:rerun-if-changed=src/extensions_local/commands.txt");
   println!("cargo:rerun-if-env-changed=MAAM_UPDATE_REPO");
+  println!("cargo:rerun-if-env-changed=MAAM_GOOGLE_CLIENT_ID");
+  println!("cargo:rerun-if-env-changed=MAAM_GOOGLE_CLIENT_SECRET");
   println!("cargo:rerun-if-env-changed=MAAM_FORK_REVISION");
 
   let mut attributes = tauri_build::Attributes::new()

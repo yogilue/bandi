@@ -159,6 +159,7 @@ pub struct ManagerSnapshot {
   #[serde(default)]
   pub dot_oauth_authorize_url: Option<String>,
   pub official_relay_url: Option<String>,
+  pub google_drive_builtin_client: bool,
   #[serde(default)]
   pub protocol_capture_enabled: bool,
   #[serde(default)]
@@ -1911,6 +1912,7 @@ impl SessionManager {
       dot_browser_waiting_uuid: locked.dot_browser_waiting_uuid.clone(),
       dot_oauth_authorize_url: locked.dot_oauth_authorize_url.clone(),
       official_relay_url: crate::sync_bundle::official_relay_url(),
+      google_drive_builtin_client: crate::google_drive_sync::has_builtin_client(),
       protocol_capture_enabled: locked.protocol_capture_enabled,
       custom_providers: locked.store.custom_providers.clone(),
       prompt_templates: locked.store.prompt_templates.clone(),

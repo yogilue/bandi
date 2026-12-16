@@ -400,6 +400,8 @@ const BACKEND_EXACT_EN: Readonly<Record<string, string>> = {
   "已取消 Google 登录": "Google sign-in cancelled",
   "已取消 Google 授权": "Google authorization was cancelled",
   "请填写有效的 Google OAuth 客户端 ID": "Enter a valid Google OAuth client ID",
+  "这不是完整的 Google OAuth 客户端 ID。完整的 ID 以数字开头、以 .apps.googleusercontent.com 结尾，请从 Google Cloud 控制台复制，或直接粘贴下载的 JSON 内容": "This is not a complete Google OAuth client ID. A complete ID starts with a number and ends with .apps.googleusercontent.com. Copy it from the Google Cloud console, or paste the downloaded JSON content directly.",
+  "此版本没有内置 Google 登录，请先填写自己的 OAuth 客户端 ID": "This version has no built-in Google sign-in. Enter your own OAuth client ID first.",
   "请先点击「使用 Google 登录」完成授权": "Choose “Sign in with Google” to authorize first",
   "Google 登录已过期或已被撤销，请重新点击「使用 Google 登录」": "Google sign-in has expired or was revoked. Choose “Sign in with Google” again.",
   "Google 登录已失效，请重新点击「使用 Google 登录」": "Google sign-in is no longer valid. Choose “Sign in with Google” again.",

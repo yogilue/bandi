@@ -119,6 +119,8 @@ jobs:
       - run: npm run tauri -- build ${{ matrix.build }} --config src-tauri/tauri.desktop.conf.json --ci
         env:
           MAAM_UPDATE_REPO: ${{ github.repository }}
+          MAAM_GOOGLE_CLIENT_ID: ${{ secrets.MAAM_GOOGLE_CLIENT_ID }}
+          MAAM_GOOGLE_CLIENT_SECRET: ${{ secrets.MAAM_GOOGLE_CLIENT_SECRET }}
           MAAM_FORK_REVISION: ${{ needs.prepare.outputs.revision }}
       - name: Pack macOS DMG and update archive
         if: matrix.name == 'macOS'

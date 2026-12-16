@@ -1479,4 +1479,8 @@ export const english = {
   "Google 云端硬盘已启用": "Google Drive on",
   "Google 云端硬盘已登录": "Google Drive signed in",
   "Google 云端硬盘同步 · {0}": "Google Drive sync · {0}",
+  "点击「使用 Google 登录」，在浏览器选择账号并允许后会自动接回这里，不需要填写任何资料。备份保存在你自己 Google 云端硬盘的应用专属隐藏文件夹，所有数据均在本机 AES-256-GCM 端到端加密后上传。": "Choose “Sign in with Google”, pick an account in the browser and allow access, and you will be brought back here automatically — no details to fill in. Backups are stored in the hidden app data folder of your own Google Drive, encrypted end to end with AES-256-GCM on this device before upload.",
+  "进阶：改用自己的 OAuth 客户端": "Advanced: use your own OAuth client",
+  "改回内置登录": "Back to built-in sign-in",
+  "已切换登录方式，请重新点击「使用 Google 登录」": "Sign-in method changed. Choose “Sign in with Google” again.",
 } as const;

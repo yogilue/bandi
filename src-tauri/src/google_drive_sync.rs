@@ -36,21 +36,81 @@ fn normalize_filename(raw: Option<&str>) -> Result<String, String> {
   Ok(name)
 }
 
+const BUILTIN_CLIENT_ID: Option<&str> = option_env!("MAAM_GOOGLE_CLIENT_ID");
+const BUILTIN_CLIENT_SECRET: Option<&str> = option_env!("MAAM_GOOGLE_CLIENT_SECRET");
+
+#[cfg(test)]
+thread_local! {
+  static BUILTIN_CLIENT_OVERRIDE: std::cell::Cell<Option<Option<(&'static str, &'static str)>>> =
+    std::cell::Cell::new(None);
+}
+
+#[cfg(test)]
+fn set_builtin_client_override_for_test(value: Option<Option<(&'static str, &'static str)>>) {
+  BUILTIN_CLIENT_OVERRIDE.with(|cell| cell.set(value));
+}
+
 fn validate_client_id(raw: &str) -> Result<&str, String> {
   let client_id = raw.trim();
-  if client_id.is_empty()
-    || client_id.len() > 256
-    || client_id
-      .chars()
-      .any(|c| c.is_whitespace() || c.is_control())
-  {
+  if client_id.is_empty() {
     return Err("请填写有效的 Google OAuth 客户端 ID".to_string());
+  }
+  const SUFFIX: &str = ".apps.googleusercontent.com";
+  let malformed = || {
+    "这不是完整的 Google OAuth 客户端 ID。完整的 ID 以数字开头、以 .apps.googleusercontent.com 结尾，请从 Google Cloud 控制台复制，或直接粘贴下载的 JSON 内容".to_string()
+  };
+  if client_id.len() > 256 || !client_id.is_ascii() {
+    return Err(malformed());
+  }
+  let Some(prefix) = client_id.strip_suffix(SUFFIX) else {
+    return Err(malformed());
+  };
+  if prefix.is_empty()
+    || !prefix.as_bytes()[0].is_ascii_digit()
+    || !prefix
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+  {
+    return Err(malformed());
   }
   Ok(client_id)
 }
 
+fn builtin_client_from(id: Option<&'static str>, secret: Option<&'static str>) -> Option<(&'static str, &'static str)> {
+  let id = id?.trim();
+  let secret = secret?.trim();
+  if secret.is_empty() || secret.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    return None;
+  }
+  let id = validate_client_id(id).ok()?;
+  Some((id, secret))
+}
+
+fn builtin_client() -> Option<(&'static str, &'static str)> {
+  #[cfg(test)]
+  if let Some(value) = BUILTIN_CLIENT_OVERRIDE.with(|cell| cell.get()) {
+    return value;
+  }
+  builtin_client_from(BUILTIN_CLIENT_ID, BUILTIN_CLIENT_SECRET)
+}
+
+pub fn has_builtin_client() -> bool {
+  cfg!(desktop) && builtin_client().is_some()
+}
+
+fn resolve_client<'a>(username: &'a str, password: &'a str) -> Result<(&'a str, &'a str), String> {
+  if !username.trim().is_empty() {
+    let client_id = validate_client_id(username)?;
+    return Ok((client_id, password.trim()));
+  }
+  if let Some((id, secret)) = builtin_client() {
+    return Ok((id, secret));
+  }
+  Err("此版本没有内置 Google 登录，请先填写自己的 OAuth 客户端 ID".to_string())
+}
+
 pub fn validate_config(cfg: &CloudSyncRequestConfig) -> Result<(), String> {
-  let _ = validate_client_id(&cfg.username)?;
+  let _ = resolve_client(&cfg.username, &cfg.password)?;
   let token = cfg.auth_token.trim();
   if token.is_empty() || token.chars().any(char::is_control) {
     return Err("请先点击「使用 Google 登录」完成授权".to_string());
@@ -105,6 +165,7 @@ pub async fn start_login(
 ) -> Result<GoogleDriveLoginResult, String> {
   #[cfg(desktop)]
   {
+    let (client_id, client_secret) = resolve_client(client_id, client_secret)?;
     imp::login(
       &imp::Endpoints::google(),
       client_id,
@@ -128,7 +189,7 @@ pub fn cancel_login() {
 
 #[cfg(desktop)]
 mod imp {
-  use super::{normalize_filename, validate_client_id, validate_config, GoogleDriveLoginResult};
+  use super::{normalize_filename, resolve_client, validate_client_id, validate_config, GoogleDriveLoginResult};
   use crate::sync_bundle::{CloudSyncRequestConfig, CloudSyncTestResult, MAX_SYNC_BODY_BYTES};
   use base64::Engine;
   use rand::RngCore;
@@ -343,7 +404,7 @@ mod imp {
     force_refresh: bool,
   ) -> Result<String, String> {
     validate_config(cfg)?;
-    let client_id = cfg.username.trim();
+    let (client_id, client_secret) = resolve_client(&cfg.username, &cfg.password)?;
     let refresh_token = cfg.auth_token.trim();
     let key = cache_key(ep, client_id, refresh_token);
     if !force_refresh {
@@ -359,7 +420,7 @@ mod imp {
       ep,
       &[
         ("client_id", client_id),
-        ("client_secret", cfg.password.trim()),
+        ("client_secret", client_secret),
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh_token),
       ],
@@ -987,6 +1048,7 @@ mod imp {
 
   #[cfg(test)]
   mod tests {
+    use super::super::builtin_client_from;
     use super::*;
     use std::sync::Arc;
 
@@ -1001,6 +1063,8 @@ mod imp {
       expected_challenge: Option<String>,
       valid_access: Vec<String>,
       refresh_calls: u32,
+      last_token_client_id: String,
+      last_token_client_secret: String,
       reject_bearer_once: bool,
       drive_disabled: bool,
       foreign_session_host: bool,
@@ -1035,7 +1099,14 @@ mod imp {
           .into_owned()
           .collect();
         let field = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
-        if field("client_id") != "client-1" || field("client_secret") != "secret-1" {
+        st.last_token_client_id = field("client_id").to_string();
+        st.last_token_client_secret = field("client_secret").to_string();
+        let known_client = (field("client_id")
+          == "1234567890-abc123def456.apps.googleusercontent.com"
+          && field("client_secret") == "secret-1")
+          || (field("client_id") == "9876543210-builtin123.apps.googleusercontent.com"
+            && field("client_secret") == "builtin-secret-1");
+        if !known_client {
           return json(401, serde_json::json!({ "error": "invalid_client" }));
         }
         return match field("grant_type") {
@@ -1290,7 +1361,7 @@ mod imp {
       CloudSyncRequestConfig {
         provider: crate::storage::CloudSyncProvider::GoogleDrive,
         url: String::new(),
-        username: "client-1".to_string(),
+        username: "1234567890-abc123def456.apps.googleusercontent.com".to_string(),
         password: "secret-1".to_string(),
         filename: None,
         auth_header_name: String::new(),
@@ -1330,10 +1401,10 @@ mod imp {
       let state_for_browser = Arc::clone(&shared);
       let seen_pages: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
       let pages = Arc::clone(&seen_pages);
-      let result = login(&ep, " client-1 ", "secret-1", Some("zh-TW"), move |authorize_url| {
+      let result = login(&ep, " 1234567890-abc123def456.apps.googleusercontent.com ", "secret-1", Some("zh-TW"), move |authorize_url| {
         let q = query_map(authorize_url);
         assert!(authorize_url.starts_with(&format!("{}/auth?", state_for_browser.lock().unwrap().base)));
-        assert_eq!(q["client_id"], "client-1");
+        assert_eq!(q["client_id"], "1234567890-abc123def456.apps.googleusercontent.com");
         assert_eq!(q["response_type"], "code");
         assert_eq!(q["scope"], SCOPE);
         assert_eq!(q["code_challenge_method"], "S256");
@@ -1368,7 +1439,7 @@ mod imp {
       assert_eq!(shared.lock().unwrap().refresh_calls, 0);
 
       // 2) 使用者在 Google 頁面按了取消。
-      let denied = login(&ep, "client-1", "secret-1", None, |authorize_url| {
+      let denied = login(&ep, "1234567890-abc123def456.apps.googleusercontent.com", "secret-1", None, |authorize_url| {
         let q = query_map(authorize_url);
         let redirect = q["redirect_uri"].clone();
         let state = q["state"].clone();
@@ -1382,7 +1453,7 @@ mod imp {
       assert_eq!(denied, "已取消 Google 授权");
 
       // 3) 在等待瀏覽器時按「取消」。
-      let cancelled = login(&ep, "client-1", "secret-1", None, |_| {
+      let cancelled = login(&ep, "1234567890-abc123def456.apps.googleusercontent.com", "secret-1", None, |_| {
         tokio::spawn(async {
           tokio::time::sleep(Duration::from_millis(50)).await;
           cancel_login();
@@ -1395,7 +1466,7 @@ mod imp {
 
       // 4) 用戶端密鑰填錯：權杖端點拒絕。
       let state_for_browser = Arc::clone(&shared);
-      let wrong_secret = login(&ep, "client-1", "nope", None, move |authorize_url| {
+      let wrong_secret = login(&ep, "1234567890-abc123def456.apps.googleusercontent.com", "nope", None, move |authorize_url| {
         let q = query_map(authorize_url);
         state_for_browser.lock().unwrap().expected_challenge = Some(q["code_challenge"].clone());
         let redirect = q["redirect_uri"].clone();
@@ -1410,7 +1481,7 @@ mod imp {
       assert!(wrong_secret.contains("客户端 ID 或客户端密钥不正确"), "{wrong_secret}");
 
       // 5) 瀏覽器打不開。
-      let no_browser = login(&ep, "client-1", "secret-1", None, |_| {
+      let no_browser = login(&ep, "1234567890-abc123def456.apps.googleusercontent.com", "secret-1", None, |_| {
         Err("打开系统浏览器失败".to_string())
       })
       .await
@@ -1518,6 +1589,169 @@ mod imp {
       let not_logged_in = download_bundle(&ep, &config("  ")).await.unwrap_err();
       assert!(not_logged_in.contains("使用 Google 登录"));
       assert!(!benign(&not_logged_in));
+    }
+
+    #[test]
+    fn validate_client_id_table() {
+      super::super::set_builtin_client_override_for_test(Some(None));
+      for ok in [
+        "1234567890-abc123def456.apps.googleusercontent.com",
+        "533832195920.apps.googleusercontent.com",
+        " 1234567890-abc123def456.apps.googleusercontent.com ",
+      ] {
+        assert!(validate_client_id(ok).is_ok(), "{ok}");
+      }
+      for bad in [
+        "someone@example.com",
+        "lf4fq52h4jgkbk1q7d39.apps.googleusercontent.com",
+        "1234567890-abc",
+        "GOCSPX-abcdef",
+        "1234567890-abc 123.apps.googleusercontent.com",
+        "1234567890-abc\t123.apps.googleusercontent.com",
+      ] {
+        let err = validate_client_id(bad).unwrap_err();
+        assert_eq!(
+          err,
+          "这不是完整的 Google OAuth 客户端 ID。完整的 ID 以数字开头、以 .apps.googleusercontent.com 结尾，请从 Google Cloud 控制台复制，或直接粘贴下载的 JSON 内容",
+          "{bad}"
+        );
+      }
+      let long_id = format!("{}1234567890.apps.googleusercontent.com", "1".repeat(300));
+      assert!(validate_client_id(&long_id).is_err());
+      assert_eq!(
+        validate_client_id("").unwrap_err(),
+        "请填写有效的 Google OAuth 客户端 ID"
+      );
+      assert_eq!(
+        validate_client_id("   ").unwrap_err(),
+        "请填写有效的 Google OAuth 客户端 ID"
+      );
+      super::super::set_builtin_client_override_for_test(None);
+    }
+
+    #[test]
+    fn builtin_client_from_cases() {
+      assert_eq!(builtin_client_from(None, None), None);
+      assert_eq!(builtin_client_from(None, Some("secret-1")), None);
+      assert_eq!(
+        builtin_client_from(
+          Some("1234567890-abc123def456.apps.googleusercontent.com"),
+          None
+        ),
+        None
+      );
+      assert_eq!(builtin_client_from(Some(""), Some("secret-1")), None);
+      assert_eq!(builtin_client_from(Some("   "), Some("secret-1")), None);
+      assert_eq!(
+        builtin_client_from(
+          Some("1234567890-abc123def456.apps.googleusercontent.com"),
+          Some("")
+        ),
+        None
+      );
+      assert_eq!(
+        builtin_client_from(
+          Some("1234567890-abc123def456.apps.googleusercontent.com"),
+          Some("   ")
+        ),
+        None
+      );
+      assert_eq!(
+        builtin_client_from(Some("someone@example.com"), Some("secret-1")),
+        None
+      );
+      assert_eq!(
+        builtin_client_from(
+          Some("lf4fq52h4jgkbk1q7d39.apps.googleusercontent.com"),
+          Some("secret-1")
+        ),
+        None
+      );
+      assert_eq!(
+        builtin_client_from(
+          Some("1234567890-abc123def456.apps.googleusercontent.com"),
+          Some("has space")
+        ),
+        None
+      );
+      assert_eq!(
+        builtin_client_from(
+          Some(" 1234567890-abc123def456.apps.googleusercontent.com "),
+          Some(" secret-1 ")
+        ),
+        Some(("1234567890-abc123def456.apps.googleusercontent.com", "secret-1"))
+      );
+    }
+
+    #[test]
+    fn resolve_client_precedence() {
+      super::super::set_builtin_client_override_for_test(Some(Some((
+        "9876543210-builtin123.apps.googleusercontent.com",
+        "builtin-secret-1",
+      ))));
+      assert_eq!(
+        resolve_client(
+          "1234567890-abc123def456.apps.googleusercontent.com",
+          "secret-1"
+        )
+        .unwrap(),
+        ("1234567890-abc123def456.apps.googleusercontent.com", "secret-1")
+      );
+      assert_eq!(
+        resolve_client(
+          " 1234567890-abc123def456.apps.googleusercontent.com ",
+          " secret-1 "
+        )
+        .unwrap(),
+        ("1234567890-abc123def456.apps.googleusercontent.com", "secret-1")
+      );
+      assert_eq!(
+        resolve_client("", "").unwrap(),
+        ("9876543210-builtin123.apps.googleusercontent.com", "builtin-secret-1")
+      );
+      assert_eq!(
+        resolve_client("   ", "ignored").unwrap(),
+        ("9876543210-builtin123.apps.googleusercontent.com", "builtin-secret-1")
+      );
+      assert!(resolve_client("someone@example.com", "secret-1").is_err());
+      super::super::set_builtin_client_override_for_test(Some(None));
+      assert_eq!(
+        resolve_client("", "").unwrap_err(),
+        "此版本没有内置 Google 登录，请先填写自己的 OAuth 客户端 ID"
+      );
+      assert_eq!(
+        resolve_client("   ", "secret-1").unwrap_err(),
+        "此版本没有内置 Google 登录，请先填写自己的 OAuth 客户端 ID"
+      );
+      super::super::set_builtin_client_override_for_test(None);
+    }
+
+    #[tokio::test]
+    async fn builtin_client_roundtrip_with_empty_config() {
+      super::super::set_builtin_client_override_for_test(Some(Some((
+        "9876543210-builtin123.apps.googleusercontent.com",
+        "builtin-secret-1",
+      ))));
+      let (ep, shared) = start_mock().await;
+      let mut cfg = config("rt-1");
+      cfg.username = String::new();
+      cfg.password = String::new();
+      let result = test_connection(&ep, &cfg).await.unwrap();
+      assert!(result.ok);
+      {
+        let st = shared.lock().unwrap();
+        assert_eq!(
+          st.last_token_client_id,
+          "9876543210-builtin123.apps.googleusercontent.com"
+        );
+        assert_eq!(st.last_token_client_secret, "builtin-secret-1");
+        assert_eq!(st.refresh_calls, 1);
+      }
+      upload_bundle(&ep, &cfg, "BUILTIN-DATA".to_string())
+        .await
+        .unwrap();
+      assert_eq!(download_bundle(&ep, &cfg).await.unwrap(), "BUILTIN-DATA");
+      super::super::set_builtin_client_override_for_test(None);
     }
 
     #[test]

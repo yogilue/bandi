@@ -28,7 +28,10 @@
         "uninstallerIcon": "icons/icon.ico",
         "template": "nsis/installer.nsi",
         "installerHooks": "nsis/zh-tw-fork-hooks.nsh",
-        "languages": ["TradChinese", "English"]
+        "languages": ["TradChinese", "English"],
+        "customLanguageFiles": {
+          "TradChinese": "nsis/TradChinese.nsh"
+        }
       }
     },
     "android": {

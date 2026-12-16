@@ -656,6 +656,7 @@ export interface ManagerSnapshot {
   dotBrowserWaitingUuid?: string | null;
   dotOauthAuthorizeUrl?: string | null;
   officialRelayUrl?: string | null;
+  googleDriveBuiltinClient?: boolean;
   protocolCaptureEnabled?: boolean;
   customProviders?: CustomProviderRecord[];
   promptTemplates?: PromptTemplate[];

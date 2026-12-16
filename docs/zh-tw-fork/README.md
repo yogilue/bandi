@@ -8,7 +8,7 @@
 - 名稱改成「班底」（軟體介面、視窗、系統匣、安裝程式、開始功能表）。
 - Windows 安裝程式的語言跟隨 Windows 顯示語言：繁體中文或 English，其他 Windows 語言顯示繁體中文。
 - 拿掉「AI 交流群」與「Token 贊助」的入口與圖片。
-- 雲端同步多一個「Google 雲端硬碟」。
+- 雲端同步多一個「Google 雲端硬碟」。建置時可以帶入內建的 Google 登入，使用者只要按一個按鈕就能登入，不用自己填用戶端 ID。
 - 檢查更新改成只看自己這個 fork 的發布，不會被官方版蓋掉。
 
 ## 修改包裡有什麼
@@ -68,10 +68,11 @@ git config user.email "<你的信箱>"
 1. 開「Actions」頁面。
 2. 第一次會看到要求確認啟用的按鈕，按下啟用按鈕。
 3. 在左邊選「Release (zh-TW fork)」。
-4. 按「Run workflow」。
-5. 分支選 `zh-tw`。
-6. 在「revision」填 `1`。
-7. 再按綠色的「Run workflow」。
+4. 選用：在執行前，可在倉庫的「Settings」→「Secrets and variables」→「Actions」新增 `MAAM_GOOGLE_CLIENT_ID` 和 `MAAM_GOOGLE_CLIENT_SECRET` 兩個倉庫密鑰。建置出來的版本就會有內建 Google 登入。不新增也可以，建置出來的版本就沒有內建登入。
+5. 按「Run workflow」。
+6. 分支選 `zh-tw`。
+7. 在「revision」填 `1`。
+8. 再按綠色的「Run workflow」。
 
 建議把上游原本的兩個流程停用：「Build installers」與「Build Sync Server Docker」。在「Actions」左邊按一下該流程，按右上角「…」，再按「Disable workflow」，它們需要上游自己的金鑰，在 fork 裡執行只會失敗。
 
@@ -110,7 +111,18 @@ git config user.email "<你的信箱>"
 
 如果電腦上原本裝的是「官方版加上繁體補丁」的版本，裝新的安裝檔就會整個換掉，不用先移除。
 
-如果安裝時看到「班底 正在執行中」，而「叠号」還開著，那是同一個程式檔被舊版開著。讓安裝程式關閉它，或先到系統匣結束「叠号」再安裝。
+安裝或移除時，如果程式還開著，會跳出這個框：
+
+> 班底 還開著，要先關閉才能繼續。
+> （舊版的名稱是「叠号」或「疊號」）
+>
+> 按「確定」：自動關閉它，然後繼續。
+>
+> 按「取消」：停止，已安裝的程式和資料都不會變動。
+
+按「確定」，程式會自動關閉，然後繼續。按「取消」，會停止，畫面會顯示「已停止：班底 還在執行中。請先結束程式，再重新執行一次。」已安裝的程式和資料都不會變動。先關閉這個視窗，到系統匣圖示按右鍵結束程式，再重新執行一次。
+
+檢查的是程式檔，不是名稱。舊版「叠号」還開著，也會顯示「班底」。所以框裡有寫舊版的名稱。
 
 如果安裝時跳出「無法開啟要寫入的檔案」，按鈕是「中止」「重試」「略過」，表示舊程式還開著。先到系統匣結束舊程式，再按「重試」。不要按「略過」。
 
@@ -186,10 +198,10 @@ cd src-tauri && cargo test --lib
 npm ci
 node scripts/fetch-sing-box.mjs --targets aarch64-apple-darwin,x86_64-apple-darwin
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
-MAAM_UPDATE_REPO=<你的 GitHub 帳號>/multi-agent-account-manager MAAM_FORK_REVISION=1 npm run tauri -- build --target universal-apple-darwin --bundles app --config src-tauri/tauri.desktop.conf.json
+MAAM_GOOGLE_CLIENT_ID=<用戶端 ID> MAAM_GOOGLE_CLIENT_SECRET=<用戶端密鑰> MAAM_UPDATE_REPO=<你的 GitHub 帳號>/multi-agent-account-manager MAAM_FORK_REVISION=1 npm run tauri -- build --target universal-apple-darwin --bundles app --config src-tauri/tauri.desktop.conf.json
 ```
 
-沒有設定 `MAAM_UPDATE_REPO` 就編譯的版本不會檢查更新。這是刻意的，避免更新成官方版。
+沒有設定 `MAAM_UPDATE_REPO` 就編譯的版本不會檢查更新。這是刻意的，避免更新成官方版。沒有設定 `MAAM_GOOGLE_CLIENT_ID` 和 `MAAM_GOOGLE_CLIENT_SECRET` 就編譯的版本沒有內建 Google 登入。
 
 上面這組本機編譯指令是照上游的流程檔整理的，還沒有實際在 Mac 上跑過。
 
