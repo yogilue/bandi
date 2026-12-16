@@ -1,0 +1,59 @@
+# Temporary: runs scripts/pack-macos-dmg.sh on the release runner with a stand-in app of about
+# the real size, so the packing step can be checked without the 30-minute app build.
+name: DMG smoke test (temporary)
+
+on:
+  push:
+    branches: [tmp/dmg-smoke]
+
+permissions:
+  contents: read
+
+jobs:
+  smoke:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Build a stand-in app of about the real size (158 MiB)
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/standin/班底.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          dd if=/dev/urandom of="$app/Contents/MacOS/multi-agent-account-manager" bs=1048576 count=70
+          dd if=/dev/urandom of="$app/Contents/MacOS/sing-box" bs=1048576 count=85
+          dd if=/dev/urandom of="$app/Contents/Resources/icon.icns" bs=1048576 count=3
+          printf '<?xml version="1.0"?><plist version="1.0"><dict/></plist>' > "$app/Contents/Info.plist"
+          du -sk "$app"
+          sw_vers
+          bash --version | head -n 1
+          df -h "$RUNNER_TEMP"
+      - name: Old command (the release run failed here)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/old-stage"
+          mkdir -p "$stage"
+          cp -R "$RUNNER_TEMP/standin/班底.app" "$stage/班底.app"
+          ln -s /Applications "$stage/Applications"
+          touch "$stage/.metadata_never_index"
+          hdiutil create -volname "班底" -srcfolder "$stage" -ov -format UDZO "$RUNNER_TEMP/old.dmg"
+          ls -l "$RUNNER_TEMP/old.dmg"
+      - name: New script
+        run: |
+          set -euo pipefail
+          bash scripts/pack-macos-dmg.sh "$RUNNER_TEMP/standin/班底.app" "$RUNNER_TEMP/out/new.dmg" "班底"
+      - name: Mount the result and compare its contents
+        run: |
+          set -euo pipefail
+          mnt="$RUNNER_TEMP/mnt"
+          mkdir -p "$mnt"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mnt" "$RUNNER_TEMP/out/new.dmg"
+          ls -la "$mnt"
+          diff -r "$RUNNER_TEMP/standin/班底.app" "$mnt/班底.app"
+          test -L "$mnt/Applications"
+          df -h "$mnt"
+          hdiutil detach "$mnt"
+          echo "contents match"
