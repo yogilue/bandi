@@ -1,6 +1,6 @@
 # Changes in this fork
 
-This is an unofficial fork of ldjx7/multi-agent-account-manager (Apache-2.0), based on upstream v0.9.12 (commit 6bb5c8c0ffb655601edb05e98f03ac86dada638b). It is not affiliated with or endorsed by the upstream project. Modified files are listed below as required by section 4(b) of the license; the git history has the exact changes.
+This is an unofficial fork of ldjx7/multi-agent-account-manager (Apache-2.0), based on upstream v0.9.12 (commit 2b6e34728691910ef719f51b5e8545c7543965df). It is not affiliated with or endorsed by the upstream project. Modified files are listed below as required by section 4(b) of the license; the git history has the exact changes.
 這是非官方的修改版，與上游專案沒有隸屬或背書關係；修改過的檔案列在下面，確切內容以 git 記錄為準。
 
 Added: Traditional Chinese (zh-TW) interface language. Files: `src/locales/zh-TW.ts` (generated), `src/i18n.ts`, `src/main.ts`, `src/styles.css`, `scripts/zh-tw/` (generator, wording overrides, and OpenCC dictionaries, Apache-2.0, see `scripts/zh-tw/opencc-data/LICENSE-OpenCC`), tray menu and notification texts in `src-tauri/src/lib.rs` and `src-tauri/src/session_manager/mod.rs`, mention keywords in `src-tauri/src/session_manager/group_chat.rs` and `src-tauri/src/im_channel.rs`.
