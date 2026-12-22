@@ -6,7 +6,7 @@ Bandi (班底) is an unofficial Traditional Chinese (Taiwan) edition of [ldjx7/m
 
 The original project is a workbench for AI assistants built on Tauri 2: several isolated accounts per AI service, group chats between AI assistants, and control of local and remote computers. For the full feature documentation see the [original project's README](https://github.com/ldjx7/multi-agent-account-manager#readme) (Simplified Chinese and English).
 
-This edition publishes desktop builds only (Windows and macOS) and is based on upstream v0.8.0. Release tags are `v<upstream version>.<edition revision>`, for example `v0.8.0.1`.
+This edition publishes desktop builds only (Windows and macOS) and is based on upstream v0.9.12. Release tags are `v<upstream version>.<edition revision>`, for example `v0.9.12.1`.
 
 ![Main window](docs/zh-tw-fork/images/main.png)
 
@@ -48,7 +48,7 @@ The same page has files a normal install does not need: `bandi-macos-universal.a
 2. Renamed to 班底 in the interface, window title, tray, installer and Start menu.
 3. A new default interface style, "Clean". The original look is still there as "Glass"; switch in Settings, on the appearance tab, under "Interface style".
 4. The Windows installer has a Traditional Chinese version and follows the Windows display language.
-5. The community-group and token-sponsorship entry points and their images are removed.
+5. The community-group and token-sponsorship entry points and their images are removed. The original project's sponsor ads, lottery and supporters list are not shown either.
 6. Cloud sync has a "Google account" option: sign in once and the accounts and settings follow the Google account to other computers. See the [Google account sync guide](docs/zh-tw-fork/google-account-sync.md) (Traditional Chinese).
 7. Update checks look at this repository's Releases only, so an update of the official app never replaces this edition.
 8. A 32-bit Windows build is published as well.
@@ -67,7 +67,7 @@ The same page has files a normal install does not need: `bandi-macos-universal.a
 
 - Accounts, sign-in states and settings are stored only on your own computer: `%APPDATA%\com.ldjx.accountmanager` on Windows, `~/Library/Application Support/com.ldjx.accountmanager` on macOS.
 - The installers contain no accounts and no settings. A fresh install starts empty.
-- This edition adds no usage tracking and sends nothing to its maintainer. It changes the original program's network behaviour in two ways only: update checks go to this repository's Releases (the app contacts GitHub at start-up), and the community-group information is no longer fetched.
+- This edition adds no usage tracking and sends nothing to its maintainer. It changes the original program's network behaviour in two ways only: update checks go to this repository's Releases (the app contacts GitHub at start-up), and community-group, sponsor and lottery information is not fetched. The anonymous usage statistics, log upload and "official account" added in upstream 0.9 need the original author's server address at build time; this repository's release workflow does not set it, so nothing is sent, although the options are still visible in Settings.
 - Every other connection comes from a feature you use yourself, for example the AI services you add, Google account sync (the data goes into your own Google account), or a WebDAV or self-hosted sync server you configure. The relay for pairing across networks is off by default; its preset address is the original author's server and can be replaced by your own.
 - Built-in Google sign-in exists only if the maintainer configured it for that build. Otherwise the sync screen shows two extra fields for your own OAuth client. The [guide](docs/zh-tw-fork/google-account-sync.md) covers both cases.
 

@@ -42,9 +42,9 @@ cd src-tauri && cargo test --lib
 cd .. && git push origin main
 ```
 
-- 衝突多半在 `src/main.ts`。解完衝突後，確認三件事：「AI 交流群」與「Token 贊助」的入口沒有回來；「Google 帳號」還在「雲端自動同步」裡；`npm run gen:zh-tw` 最後一行是 `0 problems`。
-- 合併時，如果上游改過 `.github/workflows/release.yml`、`.github/workflows/sync-server-docker.yml` 或 `community.json`，git 會問要留還是要刪：都選刪除。`README.md` 與 `README.en.md` 有衝突時保留本版的內容。
-- 上游的版本號變了以後，記得把 [README](../../README.md) 裡「以原專案 v0.8.0 為基礎」那一句和 `FORK-CHANGES.md` 的第一段改成新的版本。
+- 衝突多半在 `src/main.ts`。解完衝突後，確認四件事：「AI 交流群」與「Token 贊助」的入口沒有回來；「Google 帳號」還在「雲端自動同步」裡；贊助廣告與抽獎沒有出現（`src/main.ts` 的 `WELFARE_ENABLED` 是 `false`）；`npm run gen:zh-tw` 最後一行是 `0 problems`。
+- 合併時，如果上游改過 `.github/workflows/release.yml`、`.github/workflows/sync-server-docker.yml`、`.github/workflows/sync-sponsors-readme.yml` 或 `community.json`，git 會問要留還是要刪：都選刪除。`README.md` 與 `README.en.md` 有衝突時保留本版的內容。
+- 上游的版本號變了以後，記得把 [README](../../README.md) 裡「以原專案 v0.9.12 為基礎」那一句和 `FORK-CHANGES.md` 的第一段改成新的版本。
 - `npm run gen:zh-tw` 需要 Python 3 與 Node.js。它會重新產生 `src/locales/zh-TW.ts`。台灣用語在 `scripts/zh-tw/tw_config.py`。
 - `cargo test --lib` 在 Linux 上需要系統套件（webkit2gtk 等）。在 macOS 上不用另外裝。
 

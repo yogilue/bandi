@@ -1,7 +1,9 @@
 use crate::platform::ImportedCookieSpec;
 use crate::storage::{
-  now_ms, AccountRecord, CloudSyncProvider, CueDirectChatRecord, CustomProviderRecord,
-  ExternalAgentRecord, GroupChatRecord, NoteRecord, PromptTemplate, ProxyPool, WebDavConfig,
+  now_ms, AccountRecord, BrowserBridgeConfig, CloudSyncProvider, ComputerUseSettings,
+  CueDirectChatRecord, CustomProviderRecord, ExternalAgentRecord, GroupChatRecord,
+  ImChannelConfig, LocalGatewayConfig, LocalMcpServerConfig, McpServerConfig, NoteRecord,
+  PromptTemplate, ProxyPool, RelayProxyConfig, WebDavConfig,
 };
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -27,14 +29,83 @@ use url::Url;
 
 pub const SYNC_BUNDLE_MAGIC: &str = "MAAM_SYNC";
 pub const SYNC_BUNDLE_VERSION: u32 = 1;
+pub const SYNC_BUNDLE_GZIP_VERSION: u32 = 2;
 pub const PBKDF2_ITERATIONS: u32 = 120_000;
-pub const MAX_SYNC_BODY_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_SYNC_BODY_BYTES: usize = 128 * 1024 * 1024;
+const SYNC_BUNDLE_GZIP_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SYNC_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 pub const MAX_RELAY_BODY_BYTES: usize = 2 * 1024 * 1024;
 pub const OFFICIAL_RELAY_URL: &str = match option_env!("MAAM_RELAY_URL") {
   Some(v) => v,
-  None => "https://sync.ldjx7.qzz.io",
+  None => "",
 };
 type _HmacCheck = Hmac<Sha256>;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAppPreferences {
+  #[serde(default)]
+  pub minimize_to_tray: Option<bool>,
+  #[serde(default)]
+  pub prevent_sleep: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub global_shortcut: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub ui_zoom_percent: Option<u16>,
+  #[serde(default)]
+  pub auto_approve: Option<bool>,
+  #[serde(default)]
+  pub isolate_same_proxy_keep_alive: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub max_warm_desktop_views: Option<u8>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub idle_reclaim_mins: Option<u16>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub silent_sync_interval_mins: Option<u16>,
+  #[serde(default)]
+  pub enable_protocol_transport: Option<bool>,
+  #[serde(default)]
+  pub reply_notification_enabled: Option<bool>,
+  #[serde(default)]
+  pub reply_sound_enabled: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reply_sound_preset: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub reply_sound_volume: Option<u8>,
+  #[serde(default)]
+  pub notify_only_when_background: Option<bool>,
+  #[serde(default)]
+  pub ai_note_access_enabled: Option<bool>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub translation_engine: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub translation_target_lang: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub translation_secondary_lang: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub translation_muse_uuids: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncAppConfigBundle {
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub computer_use: Option<ComputerUseSettings>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub mcp_servers: Vec<McpServerConfig>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub local_mcp: Option<LocalMcpServerConfig>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub local_gateway: Option<LocalGatewayConfig>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub im_channels: Vec<ImChannelConfig>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub browser_bridge: Option<BrowserBridgeConfig>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub relay_proxy: Option<RelayProxyConfig>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub preferences: Option<SyncAppPreferences>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,6 +134,8 @@ pub struct SyncBundlePayload {
   pub proxy_pools: Vec<ProxyPool>,
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub provider_order: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub app_config: Option<SyncAppConfigBundle>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +176,10 @@ pub struct SyncImportSummary {
   pub merged_external_agents: usize,
   #[serde(default)]
   pub merged_proxy_pools: usize,
+  #[serde(default)]
+  pub merged_mcp_servers: usize,
+  #[serde(default)]
+  pub restored_app_config: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -186,7 +263,21 @@ pub fn validate_sync_passphrase(raw: &str) -> Result<String, String> {
 
 pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Result<String, String> {
   let pass = validate_sync_passphrase(passphrase)?;
-  let plaintext = serde_json::to_vec(payload).map_err(|e| format!("序列化同步数据失败: {e}"))?;
+  let raw_json = serde_json::to_vec(payload).map_err(|e| format!("序列化同步数据失败: {e}"))?;
+  let (plaintext, bundle_version) = if raw_json.len() > SYNC_BUNDLE_GZIP_THRESHOLD_BYTES {
+    use std::io::Write as _;
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    if enc.write_all(&raw_json).is_ok() {
+      match enc.finish() {
+        Ok(gz) if gz.len() < raw_json.len() => (gz, SYNC_BUNDLE_GZIP_VERSION),
+        _ => (raw_json, SYNC_BUNDLE_VERSION),
+      }
+    } else {
+      (raw_json, SYNC_BUNDLE_VERSION)
+    }
+  } else {
+    (raw_json, SYNC_BUNDLE_VERSION)
+  };
 
   let mut salt = [0u8; 16];
   let mut nonce_bytes = [0u8; 12];
@@ -204,7 +295,7 @@ pub fn encrypt_sync_bundle(payload: &SyncBundlePayload, passphrase: &str) -> Res
 
   let env = EncryptedSyncEnvelope {
     magic: SYNC_BUNDLE_MAGIC.to_string(),
-    version: SYNC_BUNDLE_VERSION,
+    version: bundle_version,
     kdf: "pbkdf2-sha256".to_string(),
     iterations: PBKDF2_ITERATIONS,
     cipher: "aes-256-gcm".to_string(),
@@ -230,7 +321,9 @@ pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBu
   }
   let env: EncryptedSyncEnvelope =
     serde_json::from_str(trimmed).map_err(|_| "同步备份格式无效，请确认使用 .maam 加密文件".to_string())?;
-  if env.magic != SYNC_BUNDLE_MAGIC || env.version != SYNC_BUNDLE_VERSION {
+  if env.magic != SYNC_BUNDLE_MAGIC
+    || (env.version != SYNC_BUNDLE_VERSION && env.version != SYNC_BUNDLE_GZIP_VERSION)
+  {
     return Err("不支持的同步备份版本".to_string());
   }
   if env.cipher != "aes-256-gcm" || env.kdf != "pbkdf2-sha256" {
@@ -261,7 +354,23 @@ pub fn decrypt_sync_bundle(bundle_json: &str, passphrase: &str) -> Result<SyncBu
     .decrypt(nonce, ciphertext.as_ref())
     .map_err(|_| "同步口令错误或备份文件已损坏".to_string())?;
 
-  serde_json::from_slice::<SyncBundlePayload>(&plaintext)
+  let json_bytes = if plaintext.starts_with(&[0x1f, 0x8b]) {
+    use std::io::Read as _;
+    let dec = flate2::read::GzDecoder::new(plaintext.as_slice());
+    let mut out = Vec::new();
+    dec
+      .take((MAX_SYNC_DECOMPRESSED_BYTES + 1) as u64)
+      .read_to_end(&mut out)
+      .map_err(|_| "同步备份解压失败".to_string())?;
+    if out.len() > MAX_SYNC_DECOMPRESSED_BYTES {
+      return Err("同步备份解压后体积过大".to_string());
+    }
+    out
+  } else {
+    plaintext
+  };
+
+  serde_json::from_slice::<SyncBundlePayload>(&json_bytes)
     .map_err(|_| "同步备份内容解析失败".to_string())
 }
 
@@ -820,8 +929,20 @@ pub async fn fetch_lan_sync_bundle(
     tokio::net::TcpStream::connect((ip, port)),
   )
   .await
-  .map_err(|_| "连接发送端超时，请确认两台设备在同一局域网且未关闭共享弹窗".to_string())?
-  .map_err(|e| format!("无法连接到 {ip}:{port}：{e}"))?;
+  .map_err(|_| {
+    if cfg!(target_os = "android") {
+      "连接发送端超时，请确认两台设备在同一局域网且未关闭共享弹窗，并在系统设置中授予叠号“本地网络”权限".to_string()
+    } else {
+      "连接发送端超时，请确认两台设备在同一局域网且未关闭共享弹窗".to_string()
+    }
+  })?
+  .map_err(|e| {
+    if cfg!(target_os = "android") && e.kind() == std::io::ErrorKind::PermissionDenied {
+      format!("无法连接到 {ip}:{port}：{e}（请在系统设置中授予叠号“本地网络”权限）")
+    } else {
+      format!("无法连接到 {ip}:{port}：{e}")
+    }
+  })?;
 
   let req = format!(
     "GET /sync HTTP/1.1\r\nHost: {ip}:{port}\r\nX-Sync-Token: {token}\r\nConnection: close\r\n\r\n"
@@ -2379,6 +2500,7 @@ mod tests {
         provider_id: ProviderId::muse(),
         uuid: "11111111-1111-4111-8111-111111111111".to_string(),
         alias: "work@example.com".to_string(),
+        account_email: None,
         created_at_ms: 1700000000000,
         auto_alias: false,
         proxy_url: None,
@@ -2421,6 +2543,37 @@ mod tests {
         updated_at_ms: 1700000000000,
       }],
       provider_order: Vec::new(),
+      app_config: Some(SyncAppConfigBundle {
+        computer_use: Some(ComputerUseSettings {
+          enabled: true,
+          local_brain_agent_keys: vec!["muse:11111111-1111-4111-8111-111111111111".to_string()],
+          ..ComputerUseSettings::default()
+        }),
+        mcp_servers: vec![McpServerConfig {
+          id: "mcp-1".to_string(),
+          name: "Test MCP".to_string(),
+          enabled: true,
+          transport: crate::storage::McpTransportKind::Stdio,
+          command: "npx".to_string(),
+          args: vec!["-y".to_string(), "test-mcp".to_string()],
+          url: String::new(),
+          bearer_token: String::new(),
+        }],
+        local_gateway: Some(LocalGatewayConfig {
+          enabled: true,
+          port: 19735,
+          allow_lan: false,
+          api_key: "gw-test".to_string(),
+          pools: Vec::new(),
+          ..LocalGatewayConfig::default()
+        }),
+        preferences: Some(SyncAppPreferences {
+          prevent_sleep: Some(true),
+          ui_zoom_percent: Some(110),
+          ..SyncAppPreferences::default()
+        }),
+        ..SyncAppConfigBundle::default()
+      }),
     };
 
     let encrypted = encrypt_sync_bundle(&payload, "pass1234").expect("encrypt ok");
@@ -2436,6 +2589,18 @@ mod tests {
       dec.account_cookies["muse:11111111-1111-4111-8111-111111111111"][0].value,
       "secret-val"
     );
+    let cfg = dec.app_config.as_ref().expect("app_config present");
+    assert!(cfg.computer_use.as_ref().is_some_and(|cu| cu.enabled && cu.local_brain_agent_keys.len() == 1));
+    assert_eq!(cfg.mcp_servers.len(), 1);
+    assert_eq!(cfg.mcp_servers[0].name, "Test MCP");
+    assert!(cfg.local_gateway.as_ref().is_some_and(|gw| gw.enabled && gw.port == 19735));
+    assert_eq!(cfg.preferences.as_ref().and_then(|p| p.ui_zoom_percent), Some(110));
+
+    let mut legacy_payload = dec;
+    legacy_payload.app_config = None;
+    let legacy_enc = encrypt_sync_bundle(&legacy_payload, "pass1234").expect("legacy encrypt");
+    let legacy_dec = decrypt_sync_bundle(&legacy_enc, "pass1234").expect("legacy decrypt");
+    assert!(legacy_dec.app_config.is_none());
   }
 
   #[test]

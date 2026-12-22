@@ -445,6 +445,7 @@ struct RecentConvSnapshot {
 
 async fn pull_recent_conv(
   client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
   cookie_header: &str,
   limit: usize,
 ) -> ProtocolOutcome<RecentConvSnapshot> {
@@ -463,14 +464,39 @@ async fn pull_recent_conv(
     }
   });
   let resp = match client
-    .post(url)
+    .post(&url)
     .headers(im_headers(cookie_header))
     .json(&body)
     .send()
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("拉取小豆会话失败: {e}")),
+    Err(first_err) if crate::protocol_client::is_retryable_transport_or_tls_error(&first_err) => {
+      crate::protocol_client::evict_protocol_http_client(proxy_url);
+      match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 20) {
+        Ok(fresh) => match fresh.post(&url).headers(im_headers(cookie_header)).json(&body).send().await {
+          Ok(r) => r,
+          Err(e) => {
+            return ProtocolOutcome::FallbackWebView(format!(
+              "拉取小豆会话失败: {}",
+              crate::protocol_client::format_reqwest_error(&e)
+            ));
+          }
+        },
+        Err(_) => {
+          return ProtocolOutcome::FallbackWebView(format!(
+            "拉取小豆会话失败: {}",
+            crate::protocol_client::format_reqwest_error(&first_err)
+          ));
+        }
+      }
+    }
+    Err(e) => {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "拉取小豆会话失败: {}",
+        crate::protocol_client::format_reqwest_error(&e)
+      ));
+    }
   };
   let status = resp.status().as_u16();
   if status == 401 || status == 403 {
@@ -891,9 +917,6 @@ impl XiaodouSseAccumulator {
   }
 
   pub fn combined_text(&self) -> String {
-    if !self.full_text.trim().is_empty() {
-      return self.full_text.trim().to_string();
-    }
     let mut joined = String::new();
     for id in &self.block_order {
       let Some(block) = self.blocks.get(id) else {
@@ -908,7 +931,15 @@ impl XiaodouSseAccumulator {
         joined.push_str(&block.content);
       }
     }
-    joined.trim().to_string()
+    let blocks_trimmed = joined.trim();
+    let full_trimmed = self.full_text.trim();
+    if blocks_trimmed.chars().count() > full_trimmed.chars().count() {
+      blocks_trimmed.to_string()
+    } else if !full_trimmed.is_empty() {
+      full_trimmed.to_string()
+    } else {
+      blocks_trimmed.to_string()
+    }
   }
 
   pub fn push_event(&mut self, event_name: &str, raw_data: &str) -> bool {
@@ -997,8 +1028,52 @@ impl XiaodouSseAccumulator {
       {
         collect_xiaodou_media_from_value(msg_obj, &mut self.media, 0);
         let txt = extract_text_from_message_obj(msg_obj);
-        if !txt.trim().is_empty() {
+        if !txt.trim().is_empty()
+          && txt.trim().chars().count() >= self.full_text.trim().chars().count()
+        {
           self.full_text = txt;
+        }
+        if let Some(blocks) = msg_obj.get("content_block").and_then(|v| v.as_array()) {
+          for (idx, b) in blocks.iter().enumerate() {
+            let bid = b
+              .get("block_id")
+              .and_then(|v| v.as_str())
+              .filter(|s| !s.is_empty())
+              .map(ToString::to_string)
+              .unwrap_or_else(|| format!("block_{idx}"));
+            let existing_len = self
+              .blocks
+              .get(&bid)
+              .map(|e| e.content.chars().count())
+              .unwrap_or(0);
+            let b_content = b.get("content").unwrap_or(&Value::Null);
+            if let Some(cb) = b_content.get("code_block").or_else(|| b.get("code_block")) {
+              let lang = cb.get("language").and_then(|v| v.as_str()).unwrap_or("");
+              let code = cb.get("code").and_then(|v| v.as_str()).unwrap_or("");
+              if code.chars().count() >= existing_len {
+                self.upsert_code_block(&bid, lang, code, true);
+              }
+            } else if let Some(s) = b_content.as_str().map(str::trim).filter(|s| s.starts_with('{')) {
+              if let Ok(j) = serde_json::from_str::<Value>(s) {
+                if let Some(code) = j.get("code").and_then(|v| v.as_str()) {
+                  let lang = j.get("language").and_then(|v| v.as_str()).unwrap_or("");
+                  if code.chars().count() >= existing_len {
+                    self.upsert_code_block(&bid, lang, code, true);
+                  }
+                  continue;
+                }
+              }
+              let btxt = extract_text_from_blocks(std::slice::from_ref(b));
+              if !btxt.is_empty() && btxt.chars().count() >= existing_len {
+                self.upsert_block_text(&bid, &btxt, true);
+              }
+            } else {
+              let btxt = extract_text_from_blocks(std::slice::from_ref(b));
+              if !btxt.is_empty() && btxt.chars().count() >= existing_len {
+                self.upsert_block_text(&bid, &btxt, true);
+              }
+            }
+          }
         }
       }
       return self.combined_text() != before;
@@ -1096,7 +1171,7 @@ impl XiaodouSseAccumulator {
       if msg_obj.get("user_type").and_then(|v| v.as_i64()) != Some(1) {
         let txt = extract_text_from_message_obj(msg_obj);
         if !txt.trim().is_empty() {
-          self.upsert_block_text("message", &txt, true);
+          self.upsert_block_text("message", &txt, false);
         }
       }
     }
@@ -1104,7 +1179,7 @@ impl XiaodouSseAccumulator {
     if let Some(blocks) = val.get("content_block").and_then(|v| v.as_array()) {
       let txt = extract_text_from_blocks(blocks);
       if !txt.is_empty() {
-        self.upsert_block_text("root_blocks", &txt, true);
+        self.upsert_block_text("root_blocks", &txt, false);
       }
     }
 
@@ -1115,11 +1190,22 @@ impl XiaodouSseAccumulator {
 fn find_assistant_reply_in_recent(
   messages: &[Value],
   question_id: Option<&str>,
+  target_conv_id: Option<&str>,
   started_sec: i64,
 ) -> Option<(String, Vec<GroupMediaAttachment>)> {
   for msg in messages {
     if msg.get("user_type").and_then(|v| v.as_i64()) != Some(2) {
       continue;
+    }
+    if let Some(target_cid) = target_conv_id.filter(|s| !s.is_empty()) {
+      let msg_cid = msg
+        .get("conversation_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+      if !msg_cid.is_empty() && msg_cid != target_cid {
+        continue;
+      }
     }
     let reply_id = msg.get("reply_id").and_then(|v| v.as_str()).unwrap_or("");
     let create_time = msg.get("create_time").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1137,6 +1223,37 @@ fn find_assistant_reply_in_recent(
   None
 }
 
+pub fn parse_xiaodou_conv_id_from_thread_url(raw: &str) -> Option<String> {
+  let trimmed = raw.trim();
+  if trimmed.is_empty() {
+    return None;
+  }
+  if let Ok(parsed) = url::Url::parse(trimmed) {
+    if let Some(mut segs) = parsed.path_segments() {
+      while let Some(seg) = segs.next() {
+        if matches!(seg, "chat" | "c") {
+          if let Some(cid) = segs.next().map(str::trim).filter(|s| !s.is_empty() && *s != "0" && *s != "new") {
+            return Some(cid.to_string());
+          }
+        }
+      }
+    }
+    for (k, v) in parsed.query_pairs() {
+      if matches!(k.as_ref(), "conversation_id" | "conversationId" | "cid") {
+        let cid = v.trim();
+        if !cid.is_empty() && cid != "0" {
+          return Some(cid.to_string());
+        }
+      }
+    }
+    return None;
+  }
+  if !trimmed.contains('/') && !trimmed.contains(' ') && trimmed != "0" {
+    return Some(trimmed.to_string());
+  }
+  None
+}
+
 pub async fn send_and_stream_reply(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
@@ -1145,15 +1262,39 @@ pub async fn send_and_stream_reply(
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
   checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
 ) -> ProtocolOutcome<ProtocolReply> {
+  send_and_stream_reply_in_channel(
+    proxy_url,
+    cookie_header,
+    prompt,
+    clear_context,
+    None,
+    false,
+    progress_tx,
+    checkpoint,
+  )
+  .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn send_and_stream_reply_in_channel(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  prompt: &str,
+  clear_context: bool,
+  bound_thread_url: Option<&str>,
+  create_dedicated_channel: bool,
+  progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  checkpoint: Option<crate::protocol_client::SubmissionCheckpoint<'_, bool>>,
+) -> ProtocolOutcome<ProtocolReply> {
   if extract_xiaodou_session(cookie_header).is_none() {
     return ProtocolOutcome::NeedsAuth("缺少小豆（豆包）登录 Cookie".to_string());
   }
-  let client = match build_protocol_http_client(proxy_url, 120) {
+  let mut client = match build_protocol_http_client(proxy_url, 120) {
     Ok(c) => c,
     Err(e) => return ProtocolOutcome::FallbackWebView(e),
   };
 
-  let conv = match pull_recent_conv(&client, cookie_header, 10).await {
+  let mut conv = match pull_recent_conv(&client, proxy_url, cookie_header, 10).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(msg) => return ProtocolOutcome::NeedsAuth(msg),
     ProtocolOutcome::FallbackWebView(err) => return ProtocolOutcome::FallbackWebView(err),
@@ -1162,6 +1303,25 @@ pub async fn send_and_stream_reply(
     }
   };
 
+  let bound_cid = bound_thread_url.and_then(parse_xiaodou_conv_id_from_thread_url);
+  let mut force_clear_context = false;
+  if let Some(ref cid) = bound_cid {
+    if conv.conversation_id != *cid {
+      conv.conversation_id = cid.clone();
+      conv.section_id.clear();
+    }
+  } else if create_dedicated_channel {
+    if !conv.conversation_id.is_empty() {
+      // Reuse existing conversation_id and start a fresh section via click_clear_context
+      // to avoid triggering CreateConversation 712010202 parameter error on Doubao.
+      conv.section_id.clear();
+      force_clear_context = true;
+    } else {
+      conv.section_id.clear();
+    }
+  }
+  let effective_clear_context = clear_context || force_clear_context;
+
   let now_ms = SystemTime::now()
     .duration_since(UNIX_EPOCH)
     .map(|d| d.as_millis() as i64)
@@ -1169,11 +1329,12 @@ pub async fn send_and_stream_reply(
   let started_sec = now_ms / 1000;
   let local_msg_id = Uuid::new_v4().to_string().to_uppercase();
   let block_id = Uuid::new_v4().to_string();
+  let local_conv_id = XIAODOU_LOCAL_CONV_ID.to_string();
 
   let mut client_meta = serde_json::Map::new();
   client_meta.insert(
     "local_conversation_id".to_string(),
-    json!(XIAODOU_LOCAL_CONV_ID),
+    json!(local_conv_id),
   );
   client_meta.insert("bot_id".to_string(), json!(conv.bot_id));
   if !conv.conversation_id.is_empty() {
@@ -1182,6 +1343,30 @@ pub async fn send_and_stream_reply(
   if !conv.section_id.is_empty() {
     client_meta.insert("last_section_id".to_string(), json!(conv.section_id));
     client_meta.insert("section_id".to_string(), json!(conv.section_id));
+  }
+
+  let mut option = serde_json::Map::new();
+  option.insert("send_message_scene".to_string(), json!("keyboard"));
+  option.insert("create_time_ms".to_string(), json!(now_ms));
+  option.insert("is_audio".to_string(), json!(false));
+  option.insert("answer_with_suggest".to_string(), json!(false));
+  option.insert("agent_mode".to_string(), json!(1));
+  option.insert("tts_switch".to_string(), json!(false));
+  option.insert("need_deep_think".to_string(), json!(0));
+  option.insert("click_clear_context".to_string(), json!(effective_clear_context));
+  option.insert("from_suggest".to_string(), json!(false));
+  option.insert("is_regen".to_string(), json!(false));
+  option.insert("is_replace".to_string(), json!(false));
+  option.insert("disable_sse_cache".to_string(), json!(false));
+  option.insert("resend_for_regen".to_string(), json!(false));
+  option.insert("scene_type".to_string(), json!(0));
+  option.insert("unique_key".to_string(), json!(local_msg_id));
+  option.insert(
+    "need_create_conversation".to_string(),
+    json!(conv.conversation_id.is_empty()),
+  );
+  if !conv.conversation_id.is_empty() {
+    option.insert("conversation_init_option".to_string(), json!({}));
   }
 
   let body = json!({
@@ -1198,25 +1383,7 @@ pub async fn send_and_stream_reply(
       }],
       "message_status": 0
     }],
-    "option": {
-      "send_message_scene": "keyboard",
-      "create_time_ms": now_ms,
-      "is_audio": false,
-      "answer_with_suggest": false,
-      "agent_mode": 1,
-      "tts_switch": false,
-      "need_deep_think": 0,
-      "click_clear_context": clear_context,
-      "from_suggest": false,
-      "is_regen": false,
-      "is_replace": false,
-      "disable_sse_cache": false,
-      "resend_for_regen": false,
-      "scene_type": 0,
-      "unique_key": local_msg_id,
-      "need_create_conversation": conv.conversation_id.is_empty(),
-      "conversation_init_option": {}
-    },
+    "option": Value::Object(option),
     "ext": {
       "client_report_scene": "gui"
     }
@@ -1231,14 +1398,48 @@ pub async fn send_and_stream_reply(
     }
   }
   let mut resp = match client
-    .post(chat_url)
+    .post(&chat_url)
     .headers(json_headers(cookie_header, "text/event-stream"))
     .json(&body)
     .send()
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("发送小豆消息失败: {e}")),
+    Err(first_err) if crate::protocol_client::is_pre_send_connect_or_tls_error(&first_err) => {
+      crate::protocol_client::evict_protocol_http_client(proxy_url);
+      match crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 120) {
+        Ok(fresh) => match fresh
+          .post(&chat_url)
+          .headers(json_headers(cookie_header, "text/event-stream"))
+          .json(&body)
+          .send()
+          .await
+        {
+          Ok(r) => {
+            client = fresh;
+            r
+          }
+          Err(e) => {
+            return ProtocolOutcome::FallbackWebView(format!(
+              "发送小豆消息失败: {}",
+              crate::protocol_client::format_reqwest_error(&e)
+            ));
+          }
+        },
+        Err(_) => {
+          return ProtocolOutcome::FallbackWebView(format!(
+            "发送小豆消息失败: {}",
+            crate::protocol_client::format_reqwest_error(&first_err)
+          ));
+        }
+      }
+    }
+    Err(e) => {
+      return ProtocolOutcome::FallbackWebView(format!(
+        "发送小豆消息失败: {}",
+        crate::protocol_client::format_reqwest_error(&e)
+      ));
+    }
   };
 
   let status = resp.status().as_u16();
@@ -1289,6 +1490,8 @@ pub async fn send_and_stream_reply(
     data_lines.clear();
   };
 
+  let mut stream_errored = false;
+
   loop {
     match resp.chunk().await {
       Ok(Some(bytes)) => {
@@ -1317,10 +1520,9 @@ pub async fn send_and_stream_reply(
         }
       }
       Ok(None) => break,
-      Err(e) => {
-        if acc.combined_text().is_empty() {
-          return ProtocolOutcome::FallbackWebView(format!("读取小豆流式响应失败: {e}"));
-        }
+      Err(_e) => {
+        stream_errored = true;
+        crate::protocol_client::evict_protocol_http_client(proxy_url);
         break;
       }
     }
@@ -1339,21 +1541,39 @@ pub async fn send_and_stream_reply(
     }
   }
   if let Some(ref err_msg) = acc.error_msg {
-    if acc.combined_text().is_empty() {
+    if acc.combined_text().is_empty() && !stream_errored {
       return ProtocolOutcome::FallbackWebView(err_msg.clone());
     }
   }
 
   let mut final_text = acc.combined_text();
   let mut collected_media = acc.media;
-  if final_text.is_empty() {
-    for _ in 0..3 {
-      tokio::time::sleep(Duration::from_secs(1)).await;
-      if let ProtocolOutcome::Ok(snap) = pull_recent_conv(&client, cookie_header, 6).await {
-        if let Some((found_txt, found_media)) =
-          find_assistant_reply_in_recent(&snap.messages, acc.question_id.as_deref(), started_sec)
-        {
-          if !found_txt.is_empty() {
+  let effective_target_cid = acc
+    .conversation_id
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .or_else(|| {
+      let c = conv.conversation_id.trim();
+      if c.is_empty() { None } else { Some(c) }
+    })
+    .map(ToString::to_string);
+  if (final_text.is_empty() && collected_media.is_empty()) || stream_errored || !acc.finished {
+    if stream_errored {
+      if let Ok(fresh) = crate::protocol_client::build_fresh_http1_protocol_client(proxy_url, 120) {
+        client = fresh;
+      }
+    }
+    for _ in 0..6 {
+      tokio::time::sleep(Duration::from_millis(1500)).await;
+      if let ProtocolOutcome::Ok(snap) = pull_recent_conv(&client, proxy_url, cookie_header, 10).await {
+        if let Some((found_txt, found_media)) = find_assistant_reply_in_recent(
+          &snap.messages,
+          acc.question_id.as_deref(),
+          effective_target_cid.as_deref(),
+          started_sec,
+        ) {
+          if found_txt.chars().count() > final_text.chars().count() {
             final_text = found_txt;
           }
           for item in found_media {
@@ -1362,6 +1582,24 @@ pub async fn send_and_stream_reply(
             }
           }
           break;
+        }
+      }
+    }
+  } else if acc.full_text.trim().is_empty() && !final_text.is_empty() {
+    if let ProtocolOutcome::Ok(snap) = pull_recent_conv(&client, proxy_url, cookie_header, 6).await {
+      if let Some((found_txt, found_media)) = find_assistant_reply_in_recent(
+        &snap.messages,
+        acc.question_id.as_deref(),
+        effective_target_cid.as_deref(),
+        started_sec,
+      ) {
+        if found_txt.chars().count() > final_text.chars().count() {
+          final_text = found_txt;
+        }
+        for item in found_media {
+          if !collected_media.iter().any(|m| m.url == item.url) {
+            collected_media.push(item);
+          }
         }
       }
     }
@@ -1543,6 +1781,50 @@ fn collect_set_cookies(headers: &HeaderMap, default_host: &str, out: &mut BTreeM
       }
     }
   }
+}
+
+pub fn collect_missing_xiaodou_root_cookies(cookies: &[ImportedCookieSpec]) -> Vec<ImportedCookieSpec> {
+  use std::collections::HashSet;
+
+  let mut existing_root_names: HashSet<String> = HashSet::new();
+  for c in cookies {
+    let name = c.name.trim();
+    if name.is_empty() {
+      continue;
+    }
+    let dom = c.domain.trim().to_ascii_lowercase();
+    if dom == ".doubao.com" || dom == "doubao.com" || dom == "www.doubao.com" {
+      existing_root_names.insert(name.to_ascii_lowercase());
+    }
+  }
+
+  let mut added_names: HashSet<String> = HashSet::new();
+  let mut out: Vec<ImportedCookieSpec> = Vec::new();
+  for c in cookies {
+    let name = c.name.trim();
+    if name.is_empty() || c.value.is_empty() {
+      continue;
+    }
+    let bare = c.domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    if bare != "doubao.com" && !bare.ends_with(".doubao.com") {
+      continue;
+    }
+    let key = name.to_ascii_lowercase();
+    if existing_root_names.contains(&key) || !added_names.insert(key) {
+      continue;
+    }
+    let mut cloned = c.clone();
+    cloned.domain = ".doubao.com".to_string();
+    cloned.path = "/".to_string();
+    out.push(cloned);
+  }
+  out
+}
+
+pub fn normalize_xiaodou_web_cookies(mut cookies: Vec<ImportedCookieSpec>) -> Vec<ImportedCookieSpec> {
+  let extra = collect_missing_xiaodou_root_cookies(&cookies);
+  cookies.extend(extra);
+  cookies
 }
 
 fn cookie_map_to_header(map: &BTreeMap<(String, String), ImportedCookieSpec>) -> String {
@@ -1748,7 +2030,7 @@ pub async fn poll_qr_login(proxy_url: Option<&url::Url>, token: &str) -> Xiaodou
     "confirmed" => {
       let redir = data.get("redirect_url").and_then(|v| v.as_str());
       follow_passport_redirects(&client, redir, &mut cookie_map).await;
-      let cookies: Vec<ImportedCookieSpec> = cookie_map.into_values().collect();
+      let cookies = normalize_xiaodou_web_cookies(cookie_map.into_values().collect());
       XiaodouQrPollOutcome::Confirmed { cookies }
     }
     _ => XiaodouQrPollOutcome::New,
@@ -2099,7 +2381,7 @@ pub async fn verify_sms_login(
   }
 
   Ok(XiaodouSmsLoginResult {
-    cookies: cookie_map.into_values().collect(),
+    cookies: normalize_xiaodou_web_cookies(cookie_map.into_values().collect()),
   })
 }
 
@@ -2485,5 +2767,82 @@ mod tests {
     assert_eq!(acc.media[1].url, "https://cdn.doubao.com/gen/vid-01.mp4");
     assert_eq!(acc.media[2].kind, "document");
     assert_eq!(acc.media[2].name.as_deref(), Some("notes.txt"));
+  }
+
+  #[test]
+  fn xiaodou_root_cookie_normalization_mirrors_subdomains_without_duplicates() {
+    let mk = |name: &str, value: &str, domain: &str| ImportedCookieSpec {
+      name: name.to_string(),
+      value: value.to_string(),
+      domain: domain.to_string(),
+      path: "/passport".to_string(),
+      secure: true,
+      http_only: true,
+      same_site: Some("lax".to_string()),
+      max_age_secs: Some(3600),
+    };
+    let input = vec![
+      mk("sessionid", "s_root", ".doubao.com"),
+      mk("sessionid", "s_api", "api-normal.doubao.com"),
+      mk("sid_tt", "sid_1", "api-normal.doubao.com"),
+      mk("sid_guard", "guard_1", "accounts.doubao.com"),
+      mk("sid_tt", "sid_dup", "accounts.doubao.com"),
+      mk("other_tok", "x", "bytedance.com"),
+    ];
+    let missing = collect_missing_xiaodou_root_cookies(&input);
+    assert_eq!(missing.len(), 2);
+    assert_eq!(missing[0].name, "sid_tt");
+    assert_eq!(missing[0].value, "sid_1");
+    assert_eq!(missing[0].domain, ".doubao.com");
+    assert_eq!(missing[0].path, "/");
+    assert_eq!(missing[1].name, "sid_guard");
+    assert_eq!(missing[1].domain, ".doubao.com");
+    assert_eq!(missing[1].path, "/");
+
+    let normalized = normalize_xiaodou_web_cookies(input);
+    assert_eq!(normalized.len(), 8);
+  }
+
+  #[test]
+  fn parse_xiaodou_conv_id_supports_url_and_raw() {
+    assert_eq!(
+      parse_xiaodou_conv_id_from_thread_url("https://www.doubao.com/chat/34567890123"),
+      Some("34567890123".to_string())
+    );
+    assert_eq!(
+      parse_xiaodou_conv_id_from_thread_url("34567890123"),
+      Some("34567890123".to_string())
+    );
+    assert_eq!(parse_xiaodou_conv_id_from_thread_url("https://www.doubao.com/chat/new"), None);
+  }
+
+  #[test]
+  fn xiaodou_full_msg_notify_does_not_hide_longer_block_patches() {
+    let mut acc = XiaodouSseAccumulator::default();
+    let first_full = serde_json::json!({
+      "message": {
+        "content_block": [{
+          "block_type": 10000,
+          "block_id": "b1",
+          "content": { "text_block": { "text": "前半段内容" } }
+        }]
+      }
+    });
+    acc.push_event("FULL_MSG_NOTIFY", &first_full.to_string());
+    let patch_delta = serde_json::json!({
+      "patch_op": [{
+        "patch_object": 1,
+        "patch_type": 1,
+        "patch_value": {
+          "content_block": [{
+            "block_type": 10000,
+            "block_id": "b1",
+            "content": { "text_block": { "text": "，后半段补充结论" } }
+          }]
+        }
+      }]
+    });
+    acc.push_event("SSE_REPLY", &patch_delta.to_string());
+    assert_eq!(acc.combined_text(), "前半段内容，后半段补充结论");
   }
 }

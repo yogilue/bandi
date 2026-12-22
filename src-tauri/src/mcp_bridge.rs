@@ -1,25 +1,48 @@
 use crate::browser_bridge::{constant_time_eq, generate_bridge_token};
-use crate::desktop_tools::{classify_tool_risk, desktop_tool_schemas, execute_desktop_tool, DesktopToolRisk};
+use crate::desktop_tools::{classify_tool_risk, desktop_tool_schemas, DesktopToolRisk};
 use crate::session_manager::SessionManager;
 use crate::storage::{
-  default_local_mcp_port, ComputerUseApprovalMode, LocalMcpServerConfig, LocalMcpStatus,
-  McpDiscoveredToolInfo, McpServerConfig, McpTransportKind,
+  default_local_mcp_port, AccountRecord, AuthState, ComputerUseApprovalMode, GroupReplyStatus,
+  LocalMcpServerConfig, LocalMcpStatus, McpDiscoveredToolInfo, McpServerConfig, McpTransportKind,
 };
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
+
+const MCP_DISCOVER_TIMEOUT: Duration = Duration::from_secs(25);
+#[cfg(desktop)]
+const MCP_HTTP_DISCOVER_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(desktop)]
+const MCP_CALL_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone)]
 pub struct DiscoveredMcpBinding {
   pub server: McpServerConfig,
   pub remote_name: String,
+}
+
+pub fn sanitize_mcp_input_schema(raw: Value) -> Value {
+  let mut obj = match raw {
+    Value::Object(map) => map,
+    _ => serde_json::Map::new(),
+  };
+  obj.remove("$schema");
+  if !obj.get("type").and_then(|v| v.as_str()).is_some_and(|s| !s.trim().is_empty()) {
+    obj.insert("type".to_string(), json!("object"));
+  }
+  if !obj.get("properties").is_some_and(|v| v.is_object()) {
+    obj.insert("properties".to_string(), json!({}));
+  }
+  Value::Object(obj)
 }
 
 fn sanitize_ident_segment(raw: &str) -> String {
@@ -122,143 +145,202 @@ fn format_mcp_call_result_text(result: &Value) -> String {
   serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string())
 }
 
-fn stdio_jsonrpc_exchange(
-  cfg: &McpServerConfig,
-  method: &str,
-  params: Value,
-) -> Result<Value, String> {
-  let cmd = cfg.command.trim();
-  if cmd.is_empty() {
-    return Err("Stdio MCP 命令不能为空".to_string());
-  }
-  let mut command = Command::new(cmd);
-  command
-    .args(&cfg.args)
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null());
-  #[cfg(windows)]
-  {
-    use std::os::windows::process::CommandExt;
-    command.creation_flags(0x08000000);
-  }
-  let mut child = command
-    .spawn()
-    .map_err(|e| format!("启动 MCP 进程「{cmd}」失败: {e}"))?;
+struct StdioMcpSession {
+  child: std::process::Child,
+  stdin: Option<std::process::ChildStdin>,
+  line_rx: std::sync::mpsc::Receiver<Result<String, String>>,
+  next_id: u64,
+  cancelled: Arc<AtomicBool>,
+}
 
-  let mut stdin = child
-    .stdin
-    .take()
-    .ok_or_else(|| "无法打开 MCP 标准输入".to_string())?;
-  let stdout = child
-    .stdout
-    .take()
-    .ok_or_else(|| "无法打开 MCP 标准输出".to_string())?;
-
-  let init_req = json!({
-    "jsonrpc": "2.0",
-    "id": 1,
-    "method": "initialize",
-    "params": {
-      "protocolVersion": "2024-11-05",
-      "capabilities": {},
-      "clientInfo": { "name": "diehao", "version": env!("CARGO_PKG_VERSION") }
-    }
-  });
-  let notify_init = json!({
-    "jsonrpc": "2.0",
-    "method": "notifications/initialized"
-  });
-  let call_req = json!({
-    "jsonrpc": "2.0",
-    "id": 2,
-    "method": method,
-    "params": params
-  });
-
-  let (line_tx, line_rx) = std::sync::mpsc::channel::<Result<String, String>>();
-  std::thread::spawn(move || {
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    loop {
-      line.clear();
-      match reader.read_line(&mut line) {
-        Ok(0) => break,
-        Ok(_) => {
-          if line_tx.send(Ok(line.clone())).is_err() {
-            break;
-          }
-        }
-        Err(e) => {
-          let _ = line_tx.send(Err(e.to_string()));
-          break;
-        }
-      }
-    }
-  });
-
-  let write_msg = |st: &mut std::process::ChildStdin, val: &Value| -> Result<(), String> {
+impl StdioMcpSession {
+  fn write_msg(stdin: &mut std::process::ChildStdin, val: &Value) -> Result<(), String> {
     let s = serde_json::to_string(val).map_err(|e| e.to_string())?;
-    st.write_all(s.as_bytes()).map_err(|e| e.to_string())?;
-    st.write_all(b"\n").map_err(|e| e.to_string())?;
-    st.flush().map_err(|e| e.to_string())
-  };
+    stdin.write_all(s.as_bytes()).map_err(|e| e.to_string())?;
+    stdin.write_all(b"\n").map_err(|e| e.to_string())?;
+    stdin.flush().map_err(|e| e.to_string())
+  }
 
-  let wait_for_id = |target_id: u64, deadline: std::time::Instant| -> Result<Value, String> {
+  fn wait_for_id(
+    line_rx: &std::sync::mpsc::Receiver<Result<String, String>>,
+    cancelled: &AtomicBool,
+    target_id: u64,
+    method: &str,
+    timeout: Duration,
+  ) -> Result<Value, String> {
+    let deadline = std::time::Instant::now() + timeout;
     loop {
+      if cancelled.load(Ordering::Relaxed) {
+        return Err("MCP 操作已取消".to_string());
+      }
       let now = std::time::Instant::now();
       if now >= deadline {
         return Err(format!("等待 MCP 响应超时（method={method}）"));
       }
-      let rem = deadline.saturating_duration_since(now);
-      let line = line_rx
-        .recv_timeout(rem)
-        .map_err(|_| format!("等待 MCP 响应超时（method={method}）"))??;
-      let t = line.trim();
-      if t.is_empty() {
-        continue;
-      }
-      if let Ok(val) = serde_json::from_str::<Value>(t) {
-        if val.get("id").and_then(|v| v.as_u64()) == Some(target_id) {
-          return Ok(val);
+      let slice = deadline
+        .saturating_duration_since(now)
+        .min(Duration::from_millis(200));
+      match line_rx.recv_timeout(slice) {
+        Ok(Ok(line)) => {
+          let t = line.trim();
+          if t.is_empty() {
+            continue;
+          }
+          if let Ok(val) = serde_json::from_str::<Value>(t) {
+            if val.get("id").and_then(|v| v.as_u64()) == Some(target_id) {
+              return Ok(val);
+            }
+          }
+        }
+        Ok(Err(e)) => return Err(format!("读取 MCP 输出失败: {e}")),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+          return Err(format!("MCP 进程已退出（method={method}）"));
         }
       }
     }
-  };
+  }
 
-  let deadline = std::time::Instant::now() + Duration::from_secs(18);
-  let res = (|| {
-    write_msg(&mut stdin, &init_req).map_err(|e| format!("写入 MCP initialize 失败: {e}"))?;
-    let init_resp = wait_for_id(1, deadline)?;
-    let _ = extract_jsonrpc_result(init_resp)?;
-    write_msg(&mut stdin, &notify_init).map_err(|e| format!("发送 MCP initialized 失败: {e}"))?;
-    write_msg(&mut stdin, &call_req).map_err(|e| format!("发送 MCP {method} 失败: {e}"))?;
-    let resp = wait_for_id(2, deadline)?;
+  fn open(
+    cfg: &McpServerConfig,
+    timeout: Duration,
+    cancelled: Arc<AtomicBool>,
+  ) -> Result<Self, String> {
+    let cmd = cfg.command.trim();
+    if cmd.is_empty() {
+      return Err("Stdio MCP 命令不能为空".to_string());
+    }
+    let mut command = Command::new(cmd);
+    command
+      .args(&cfg.args)
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+      use std::os::windows::process::CommandExt;
+      command.creation_flags(0x08000000);
+    }
+    let mut child = command
+      .spawn()
+      .map_err(|e| format!("启动 MCP 进程「{cmd}」失败: {e}"))?;
+
+    let mut stdin = child
+      .stdin
+      .take()
+      .ok_or_else(|| "无法打开 MCP 标准输入".to_string())?;
+    let stdout = child
+      .stdout
+      .take()
+      .ok_or_else(|| "无法打开 MCP 标准输出".to_string())?;
+
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    std::thread::spawn(move || {
+      let mut reader = BufReader::new(stdout);
+      let mut line = String::new();
+      loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+          Ok(0) => break,
+          Ok(_) => {
+            if line_tx.send(Ok(line.clone())).is_err() {
+              break;
+            }
+          }
+          Err(e) => {
+            let _ = line_tx.send(Err(e.to_string()));
+            break;
+          }
+        }
+      }
+    });
+
+    let init_req = json!({
+      "jsonrpc": "2.0",
+      "id": 1,
+      "method": "initialize",
+      "params": {
+        "protocolVersion": "2024-11-05",
+        "capabilities": {},
+        "clientInfo": { "name": "diehao", "version": env!("CARGO_PKG_VERSION") }
+      }
+    });
+    let notify_init = json!({
+      "jsonrpc": "2.0",
+      "method": "notifications/initialized"
+    });
+
+    let init_res = (|| {
+      Self::write_msg(&mut stdin, &init_req)
+        .map_err(|e| format!("写入 MCP initialize 失败: {e}"))?;
+      let init_resp = Self::wait_for_id(&line_rx, &cancelled, 1, "initialize", timeout)?;
+      let _ = extract_jsonrpc_result(init_resp)?;
+      Self::write_msg(&mut stdin, &notify_init)
+        .map_err(|e| format!("发送 MCP initialized 失败: {e}"))?;
+      Ok::<(), String>(())
+    })();
+
+    if let Err(err) = init_res {
+      drop(stdin);
+      let _ = child.kill();
+      let _ = child.wait();
+      return Err(err);
+    }
+
+    Ok(Self {
+      child,
+      stdin: Some(stdin),
+      line_rx,
+      next_id: 2,
+      cancelled,
+    })
+  }
+
+  fn request(&mut self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+    let req_id = self.next_id;
+    self.next_id = self.next_id.saturating_add(1);
+    let req = json!({
+      "jsonrpc": "2.0",
+      "id": req_id,
+      "method": method,
+      "params": params,
+    });
+    let stdin = self
+      .stdin
+      .as_mut()
+      .ok_or_else(|| "MCP 标准输入已关闭".to_string())?;
+    Self::write_msg(stdin, &req).map_err(|e| format!("发送 MCP {method} 失败: {e}"))?;
+    let resp = Self::wait_for_id(&self.line_rx, &self.cancelled, req_id, method, timeout)?;
     extract_jsonrpc_result(resp)
-  })();
-
-  drop(stdin);
-  let _ = child.kill();
-  let _ = child.wait();
-  res
+  }
 }
 
-async fn http_jsonrpc_exchange(
+impl Drop for StdioMcpSession {
+  fn drop(&mut self) {
+    self.cancelled.store(true, Ordering::Relaxed);
+    drop(self.stdin.take());
+    let _ = self.child.kill();
+    let _ = self.child.wait();
+  }
+}
+
+fn stdio_jsonrpc_exchange(
   cfg: &McpServerConfig,
   method: &str,
   params: Value,
+  timeout: Duration,
 ) -> Result<Value, String> {
-  let url = cfg.url.trim();
-  if url.is_empty() {
-    return Err("HTTP MCP URL 不能为空".to_string());
-  }
-  let client = crate::platform::new_reqwest_client_builder()
-    .connect_timeout(Duration::from_secs(8))
-    .timeout(Duration::from_secs(20))
-    .build()
-    .map_err(|e| format!("初始化 HTTP MCP 客户端失败: {e}"))?;
+  let cancelled = Arc::new(AtomicBool::new(false));
+  let mut session = StdioMcpSession::open(cfg, timeout, cancelled)?;
+  session.request(method, params, timeout)
+}
 
-  let send_rpc = |rpc_body: Value, session_id: Option<&str>| {
+async fn http_initialize_session(
+  client: &reqwest::Client,
+  cfg: &McpServerConfig,
+  url: &str,
+) -> Result<Option<String>, String> {
+  let build_req = |rpc_body: Value, session_id: Option<&str>| {
     let mut req = client
       .post(url)
       .header(reqwest::header::CONTENT_TYPE, "application/json")
@@ -274,7 +356,7 @@ async fn http_jsonrpc_exchange(
     req.json(&rpc_body)
   };
 
-  let init_resp = send_rpc(
+  let init_resp = build_req(
     json!({
       "jsonrpc": "2.0",
       "id": 1,
@@ -301,7 +383,7 @@ async fn http_jsonrpc_exchange(
     let err_body = init_resp.text().await.unwrap_or_default();
     return Err(format!("MCP HTTP initialize {init_status}: {err_body}"));
   }
-  let _ = send_rpc(
+  let _ = build_req(
     json!({
       "jsonrpc": "2.0",
       "method": "notifications/initialized",
@@ -311,181 +393,400 @@ async fn http_jsonrpc_exchange(
   )
   .send()
   .await;
+  Ok(session_id)
+}
 
-  let resp = send_rpc(
-    json!({
+async fn http_send_rpc(
+  client: &reqwest::Client,
+  cfg: &McpServerConfig,
+  url: &str,
+  session_id: Option<&str>,
+  method: &str,
+  params: Value,
+) -> Result<Value, (u16, String)> {
+  let mut req = client
+    .post(url)
+    .header(reqwest::header::CONTENT_TYPE, "application/json")
+    .header(reqwest::header::ACCEPT, "application/json, text/event-stream");
+  if !cfg.bearer_token.trim().is_empty() {
+    req = req.bearer_auth(cfg.bearer_token.trim());
+  }
+  if let Some(sid) = session_id {
+    if !sid.is_empty() {
+      req = req.header("Mcp-Session-Id", sid);
+    }
+  }
+  let resp = req
+    .json(&json!({
       "jsonrpc": "2.0",
       "id": 2,
       "method": method,
       "params": params
-    }),
-    session_id.as_deref(),
-  )
-  .send()
-  .await
-  .map_err(|e| format!("请求 MCP HTTP 服务失败: {e}"))?;
+    }))
+    .send()
+    .await
+    .map_err(|e| (0u16, format!("请求 MCP HTTP 服务失败: {e}")))?;
 
   let status = resp.status();
   let text = resp
     .text()
     .await
-    .map_err(|e| format!("读取 MCP HTTP 响应失败: {e}"))?;
+    .map_err(|e| (0u16, format!("读取 MCP HTTP 响应失败: {e}")))?;
   if !status.is_success() {
-    return Err(format!("MCP HTTP {status}: {text}"));
+    return Err((status.as_u16(), format!("MCP HTTP {status}: {text}")));
   }
-  let parsed = parse_sse_or_json_rpc(&text, 2)?;
-  extract_jsonrpc_result(parsed)
+  let parsed = parse_sse_or_json_rpc(&text, 2).map_err(|e| (0u16, e))?;
+  extract_jsonrpc_result(parsed).map_err(|e| (0u16, e))
+}
+
+async fn http_jsonrpc_exchange(
+  cfg: &McpServerConfig,
+  method: &str,
+  params: Value,
+  timeout: Duration,
+) -> Result<Value, String> {
+  let url = cfg.url.trim();
+  if url.is_empty() {
+    return Err("HTTP MCP URL 不能为空".to_string());
+  }
+  let client = crate::platform::new_reqwest_client_builder()
+    .connect_timeout(Duration::from_secs(8))
+    .timeout(timeout)
+    .build()
+    .map_err(|e| format!("初始化 HTTP MCP 客户端失败: {e}"))?;
+
+  let session_id = http_initialize_session(&client, cfg, url).await?;
+  http_send_rpc(&client, cfg, url, session_id.as_deref(), method, params)
+    .await
+    .map_err(|(_, msg)| msg)
 }
 
 async fn mcp_jsonrpc_call(
   cfg: &McpServerConfig,
   method: &str,
   params: Value,
+  timeout: Duration,
 ) -> Result<Value, String> {
   match cfg.transport {
     McpTransportKind::Stdio => {
       let cfg_owned = cfg.clone();
       let m_owned = method.to_string();
-      tokio::task::spawn_blocking(move || stdio_jsonrpc_exchange(&cfg_owned, &m_owned, params))
-        .await
-        .map_err(|e| format!("Stdio MCP 执行异常: {e}"))?
+      tokio::task::spawn_blocking(move || {
+        stdio_jsonrpc_exchange(&cfg_owned, &m_owned, params, timeout)
+      })
+      .await
+      .map_err(|e| format!("Stdio MCP 执行异常: {e}"))?
     }
-    McpTransportKind::Http => http_jsonrpc_exchange(cfg, method, params).await,
+    McpTransportKind::Http => http_jsonrpc_exchange(cfg, method, params, timeout).await,
   }
+}
+
+fn extract_raw_tools(result: &Value) -> Vec<(String, String, Value)> {
+  result
+    .get("tools")
+    .and_then(|v| v.as_array())
+    .cloned()
+    .unwrap_or_default()
+    .into_iter()
+    .filter_map(|t| {
+      let name = t.get("name").and_then(|v| v.as_str())?.trim().to_string();
+      if name.is_empty() {
+        return None;
+      }
+      let desc = t
+        .get("description")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+      let schema = sanitize_mcp_input_schema(
+        t.get("inputSchema")
+          .cloned()
+          .unwrap_or_else(|| json!({ "type": "object", "properties": {} })),
+      );
+      Some((name, desc, schema))
+    })
+    .collect()
 }
 
 pub async fn list_server_tools(cfg: &McpServerConfig) -> Result<Vec<McpDiscoveredToolInfo>, String> {
-  let result = mcp_jsonrpc_call(cfg, "tools/list", json!({})).await?;
-  let raw_tools = result
-    .get("tools")
-    .and_then(|v| v.as_array())
-    .cloned()
-    .unwrap_or_default();
+  let result = mcp_jsonrpc_call(cfg, "tools/list", json!({}), MCP_DISCOVER_TIMEOUT).await?;
   Ok(
-    raw_tools
+    extract_raw_tools(&result)
       .into_iter()
-      .filter_map(|t| {
-        let name = t.get("name").and_then(|v| v.as_str())?.trim().to_string();
-        if name.is_empty() {
-          return None;
-        }
-        let description = t
-          .get("description")
-          .and_then(|v| v.as_str())
-          .unwrap_or("")
-          .to_string();
-        Some(McpDiscoveredToolInfo { name, description })
-      })
+      .map(|(name, description, _)| McpDiscoveredToolInfo { name, description })
       .collect(),
   )
 }
 
-async fn discover_server_full_tools(
-  cfg: &McpServerConfig,
-) -> Result<Vec<(String, String, Value)>, String> {
-  let result = tokio::time::timeout(
-    Duration::from_secs(5),
-    mcp_jsonrpc_call(cfg, "tools/list", json!({})),
-  )
-  .await
-  .map_err(|_| format!("连接 MCP「{}」超时", cfg.name))??;
-  let raw_tools = result
-    .get("tools")
-    .and_then(|v| v.as_array())
-    .cloned()
-    .unwrap_or_default();
-  Ok(
-    raw_tools
-      .into_iter()
-      .filter_map(|t| {
-        let name = t.get("name").and_then(|v| v.as_str())?.trim().to_string();
-        if name.is_empty() {
-          return None;
-        }
-        let desc = t
-          .get("description")
-          .and_then(|v| v.as_str())
-          .unwrap_or("")
-          .to_string();
-        let schema = t
-          .get("inputSchema")
-          .cloned()
-          .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-        Some((name, desc, schema))
-      })
-      .collect(),
-  )
+#[cfg(desktop)]
+pub struct McpClientPool {
+  stdio_sessions: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<StdioMcpSession>>>>,
+  stdio_cancel_flags: StdMutex<Vec<Arc<AtomicBool>>>,
+  http_sessions: tokio::sync::Mutex<HashMap<String, String>>,
 }
 
-pub async fn discover_enabled_mcp_tools(
-  servers: &[McpServerConfig],
-) -> (Vec<Value>, HashMap<String, DiscoveredMcpBinding>) {
-  let enabled: Vec<McpServerConfig> = servers.iter().filter(|s| s.enabled).cloned().collect();
-  if enabled.is_empty() {
-    return (Vec::new(), HashMap::new());
-  }
-  let mut handles = Vec::with_capacity(enabled.len());
-  for srv in enabled {
-    handles.push(tokio::spawn(async move {
-      let res = discover_server_full_tools(&srv).await;
-      (srv, res)
-    }));
-  }
-  let mut schemas = Vec::new();
-  let mut map: HashMap<String, DiscoveredMcpBinding> = HashMap::new();
-  for h in handles {
-    let Ok((srv, Ok(tools))) = h.await else {
-      continue;
-    };
-    for (remote_name, description, input_schema) in tools {
-      let exposed_name = build_namespaced_tool_name(&srv.id, &remote_name, &mut map);
-      let safe_desc = if description.trim().is_empty() {
-        format!("[MCP:{}] {}", srv.name, remote_name)
-      } else {
-        format!("[MCP:{}] {}", srv.name, description.trim())
-      };
-      let binding = DiscoveredMcpBinding {
-        server: srv.clone(),
-        remote_name,
-      };
-      schemas.push(json!({
-        "type": "function",
-        "function": {
-          "name": exposed_name,
-          "description": safe_desc,
-          "parameters": input_schema,
-        }
-      }));
-      map.insert(exposed_name, binding);
+#[cfg(desktop)]
+impl Drop for McpClientPool {
+  fn drop(&mut self) {
+    if let Ok(flags) = self.stdio_cancel_flags.lock() {
+      for flag in flags.iter() {
+        flag.store(true, Ordering::Relaxed);
+      }
     }
   }
-  (schemas, map)
 }
 
-pub async fn call_server_tool(
-  cfg: &McpServerConfig,
-  tool_name: &str,
-  arguments: Value,
-) -> Result<String, String> {
-  let result = mcp_jsonrpc_call(
-    cfg,
-    "tools/call",
-    json!({
-      "name": tool_name,
+#[cfg(desktop)]
+impl McpClientPool {
+  pub fn new() -> Self {
+    Self {
+      stdio_sessions: tokio::sync::Mutex::new(HashMap::new()),
+      stdio_cancel_flags: StdMutex::new(Vec::new()),
+      http_sessions: tokio::sync::Mutex::new(HashMap::new()),
+    }
+  }
+
+  fn track_cancel_flag(&self, flag: Arc<AtomicBool>) {
+    if let Ok(mut flags) = self.stdio_cancel_flags.lock() {
+      flags.push(flag);
+    }
+  }
+
+  async fn open_and_store_stdio_session(
+    &self,
+    cfg: &McpServerConfig,
+  ) -> Result<Arc<tokio::sync::Mutex<StdioMcpSession>>, String> {
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    self.track_cancel_flag(Arc::clone(&cancel_flag));
+    let cfg_owned = cfg.clone();
+    let session = tokio::task::spawn_blocking(move || {
+      StdioMcpSession::open(&cfg_owned, MCP_DISCOVER_TIMEOUT, cancel_flag)
+    })
+    .await
+    .map_err(|e| format!("启动 MCP「{}」异常: {e}", cfg.name))??;
+    let arc = Arc::new(tokio::sync::Mutex::new(session));
+    self
+      .stdio_sessions
+      .lock()
+      .await
+      .insert(cfg.id.clone(), Arc::clone(&arc));
+    Ok(arc)
+  }
+
+  async fn discover_single_server(
+    &self,
+    srv: &McpServerConfig,
+  ) -> Result<Vec<(String, String, Value)>, String> {
+    match srv.transport {
+      McpTransportKind::Stdio => {
+        let session_arc = self.open_and_store_stdio_session(srv).await?;
+        let mut guard = session_arc.lock_owned().await;
+        let res = tokio::task::spawn_blocking(move || {
+          guard.request("tools/list", json!({}), MCP_DISCOVER_TIMEOUT)
+        })
+        .await
+        .map_err(|e| format!("读取 MCP「{}」工具列表异常: {e}", srv.name))?;
+        match res {
+          Ok(val) => Ok(extract_raw_tools(&val)),
+          Err(err) => {
+            self.stdio_sessions.lock().await.remove(&srv.id);
+            Err(err)
+          }
+        }
+      }
+      McpTransportKind::Http => {
+        let url = srv.url.trim();
+        if url.is_empty() {
+          return Err("HTTP MCP URL 不能为空".to_string());
+        }
+        let client = crate::platform::new_reqwest_client_builder()
+          .connect_timeout(Duration::from_secs(8))
+          .timeout(MCP_HTTP_DISCOVER_TIMEOUT)
+          .build()
+          .map_err(|e| format!("初始化 HTTP MCP 客户端失败: {e}"))?;
+        let session_id = http_initialize_session(&client, srv, url).await?;
+        if let Some(ref sid) = session_id {
+          self.http_sessions.lock().await.insert(srv.id.clone(), sid.clone());
+        }
+        let val = http_send_rpc(
+          &client,
+          srv,
+          url,
+          session_id.as_deref(),
+          "tools/list",
+          json!({}),
+        )
+        .await
+        .map_err(|(_, msg)| msg)?;
+        Ok(extract_raw_tools(&val))
+      }
+    }
+  }
+
+  pub async fn discover_enabled_tools(
+    &self,
+    servers: &[McpServerConfig],
+  ) -> (Vec<Value>, HashMap<String, DiscoveredMcpBinding>, Vec<String>) {
+    let enabled: Vec<McpServerConfig> = servers.iter().filter(|s| s.enabled).cloned().collect();
+    if enabled.is_empty() {
+      return (Vec::new(), HashMap::new(), Vec::new());
+    }
+    let futs = enabled.into_iter().map(|srv| async move {
+      let res = self.discover_single_server(&srv).await;
+      (srv, res)
+    });
+    let results = futures_util::future::join_all(futs).await;
+    let mut schemas = Vec::new();
+    let mut map: HashMap<String, DiscoveredMcpBinding> = HashMap::new();
+    let mut warnings = Vec::new();
+    for (srv, res) in results {
+      let tools = match res {
+        Ok(t) => t,
+        Err(err) => {
+          warnings.push(format!("{}：{}", srv.name, err));
+          continue;
+        }
+      };
+      for (remote_name, description, input_schema) in tools {
+        let exposed_name = build_namespaced_tool_name(&srv.id, &remote_name, &mut map);
+        let safe_desc = if description.trim().is_empty() {
+          format!("[MCP:{}] {}", srv.name, remote_name)
+        } else {
+          format!("[MCP:{}] {}", srv.name, description.trim())
+        };
+        let binding = DiscoveredMcpBinding {
+          server: srv.clone(),
+          remote_name,
+        };
+        schemas.push(json!({
+          "type": "function",
+          "function": {
+            "name": exposed_name,
+            "description": safe_desc,
+            "parameters": input_schema,
+          }
+        }));
+        map.insert(exposed_name, binding);
+      }
+    }
+    (schemas, map, warnings)
+  }
+
+  pub async fn call_tool(
+    &self,
+    binding: &DiscoveredMcpBinding,
+    arguments: Value,
+  ) -> Result<String, String> {
+    let params = json!({
+      "name": binding.remote_name,
       "arguments": arguments,
-    }),
-  )
-  .await?;
-  Ok(format_mcp_call_result_text(&result))
+    });
+    let result = match binding.server.transport {
+      McpTransportKind::Stdio => {
+        let existing = self
+          .stdio_sessions
+          .lock()
+          .await
+          .get(&binding.server.id)
+          .cloned();
+        let session_arc = match existing {
+          Some(s) => s,
+          None => self.open_and_store_stdio_session(&binding.server).await?,
+        };
+        let mut guard = session_arc.lock_owned().await;
+        let res = tokio::task::spawn_blocking(move || {
+          guard.request("tools/call", params, MCP_CALL_TIMEOUT)
+        })
+        .await
+        .map_err(|e| format!("Stdio MCP 执行异常: {e}"))?;
+        if res.is_err() {
+          self.stdio_sessions.lock().await.remove(&binding.server.id);
+        }
+        res?
+      }
+      McpTransportKind::Http => {
+        let url = binding.server.url.trim();
+        if url.is_empty() {
+          return Err("HTTP MCP URL 不能为空".to_string());
+        }
+        let client = crate::platform::new_reqwest_client_builder()
+          .connect_timeout(Duration::from_secs(8))
+          .timeout(MCP_CALL_TIMEOUT)
+          .build()
+          .map_err(|e| format!("初始化 HTTP MCP 客户端失败: {e}"))?;
+        let mut sid = self.http_sessions.lock().await.get(&binding.server.id).cloned();
+        if sid.is_none() {
+          sid = http_initialize_session(&client, &binding.server, url).await?;
+          if let Some(ref s) = sid {
+            self
+              .http_sessions
+              .lock()
+              .await
+              .insert(binding.server.id.clone(), s.clone());
+          }
+        }
+        match http_send_rpc(
+          &client,
+          &binding.server,
+          url,
+          sid.as_deref(),
+          "tools/call",
+          params.clone(),
+        )
+        .await
+        {
+          Ok(val) => val,
+          Err((code, msg)) if code == 400 || code == 404 => {
+            let new_sid = http_initialize_session(&client, &binding.server, url).await?;
+            if let Some(ref s) = new_sid {
+              self
+                .http_sessions
+                .lock()
+                .await
+                .insert(binding.server.id.clone(), s.clone());
+            } else {
+              self.http_sessions.lock().await.remove(&binding.server.id);
+            }
+            http_send_rpc(
+              &client,
+              &binding.server,
+              url,
+              new_sid.as_deref(),
+              "tools/call",
+              params,
+            )
+            .await
+            .map_err(|(_, e)| if e.is_empty() { msg } else { e })?
+          }
+          Err((_, msg)) => return Err(msg),
+        }
+      }
+    };
+    Ok(format_mcp_call_result_text(&result))
+  }
 }
 
 pub fn build_openai_tool_schemas_with_mcp(
   base_schemas: &[Value],
   mcp_schemas: &[Value],
 ) -> Vec<Value> {
-  let mut combined = Vec::with_capacity(base_schemas.len() + mcp_schemas.len());
+  let studio_schemas: Vec<Value> = diehao_studio_tools_to_mcp_list()
+    .into_iter()
+    .map(|t| {
+      json!({
+        "type": "function",
+        "function": {
+          "name": t["name"],
+          "description": t["description"],
+          "parameters": t["inputSchema"],
+        }
+      })
+    })
+    .collect();
+  let mut combined = Vec::with_capacity(base_schemas.len() + mcp_schemas.len() + studio_schemas.len());
   combined.extend_from_slice(base_schemas);
   combined.extend_from_slice(mcp_schemas);
+  combined.extend(studio_schemas);
   combined
 }
 
@@ -509,6 +810,892 @@ pub fn desktop_tools_to_mcp_list() -> Vec<Value> {
     .collect()
 }
 
+#[derive(Debug, Clone)]
+struct LocalMcpTaskRecord {
+  task_id: String,
+  kind: String,
+  provider_id: String,
+  account_uuid: String,
+  account_alias: String,
+  group_id: String,
+  user_msg_id: String,
+  assistant_msg_id: String,
+  created_at_ms: u64,
+}
+
+type LocalMcpTaskMap = Arc<tokio::sync::Mutex<HashMap<String, LocalMcpTaskRecord>>>;
+
+pub fn diehao_studio_tools_to_mcp_list() -> Vec<Value> {
+  vec![
+    json!({
+      "name": "diehao_studio_list_projects",
+      "description": "列出叠号创意工作台（Studio）的无限画布项目与能力池。",
+      "inputSchema": { "type": "object", "properties": {} }
+    }),
+    json!({
+      "name": "diehao_studio_create_workflow",
+      "description": "在叠号创意工作台（无限画布）自动创建多节点工作流并自动排版连线，可选自动运行。节点类型支持 text/asset/ai_write/ai_image/pick_image/ai_video/export。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string", "description": "工作流项目名称。" },
+          "nodes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": { "type": "string" },
+                "kind": { "type": "string" },
+                "title": { "type": "string" },
+                "prompt": { "type": "string" },
+                "image_path": { "type": "string", "description": "可选，本地参考图绝对路径。" },
+                "duration_secs": { "type": "number", "description": "可选，视频时长（1~600 秒）。" },
+                "aspect_ratio": { "type": "string", "description": "可选，如 16:9 / 9:16 / 1:1。" },
+                "candidate_count": { "type": "number" },
+                "provider_id": { "type": "string" },
+                "account_uuid": { "type": "string" },
+                "pool_id": { "type": "string" }
+              },
+              "required": ["kind"]
+            }
+          },
+          "edges": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "from": { "type": "string" },
+                "to": { "type": "string" },
+                "from_port": { "type": "string" },
+                "to_port": { "type": "string" }
+              },
+              "required": ["from", "to"]
+            }
+          },
+          "auto_run": { "type": "boolean", "description": "可选，创建后是否立即启动运行。" }
+        },
+        "required": ["nodes"]
+      }
+    }),
+    json!({
+      "name": "diehao_studio_run_workflow",
+      "description": "启动指定的创意工作台画布项目运行。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string" },
+          "target_node_id": { "type": "string" },
+          "scope": { "type": "string", "description": "full_canvas / single_node / downstream" }
+        },
+        "required": ["project_id"]
+      }
+    }),
+    json!({
+      "name": "diehao_studio_get_status",
+      "description": "查询指定创意工作台画布项目的节点状态与已完成产物的本地文件路径。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project_id": { "type": "string" }
+        },
+        "required": ["project_id"]
+      }
+    }),
+  ]
+}
+
+pub fn diehao_tools_to_mcp_list() -> Vec<Value> {
+  let mut list = vec![
+    json!({
+      "name": "diehao_list_accounts",
+      "description": "查询叠号中已登录的 AI 账号列表、在线状态、剩余额度与支持能力（严格脱敏，不包含 Cookie、Token 或代理凭证）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "provider_id": { "type": "string", "description": "可选，按平台筛选（如 muse、hark、cue、xiaodou、dot、external）。" },
+          "only_online": { "type": "boolean", "description": "可选，为 true 时仅返回在线（未登出）账号。" }
+        }
+      }
+    }),
+    json!({
+      "name": "diehao_ask_account",
+      "description": "调用叠号中的指定 AI 账号（或按平台自动优选在线且额度充足的账号）发送消息并等待回复。支持传入本地附件路径（参考图/文档）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": { "type": "string", "description": "要发送给 AI 账号的提示词或任务描述。" },
+          "account_uuid": { "type": "string", "description": "可选，精确指定账号 UUID。" },
+          "alias": { "type": "string", "description": "可选，按账号别名/昵称匹配。" },
+          "provider_id": { "type": "string", "description": "可选，指定平台（如 muse、hark、cue、xiaodou、dot、external）。未指定账号时自动选最优在线账号。" },
+          "attachment_paths": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "可选，本地附件文件绝对路径列表（最多 6 个，单文件不超过 50MB）。"
+          },
+          "wait_timeout_secs": { "type": "number", "description": "可选，同步等待回复的超时秒数（默认 90，范围 5~600）。" }
+        },
+        "required": ["prompt"]
+      }
+    }),
+    json!({
+      "name": "diehao_start_task",
+      "description": "异步提交耗时任务（如生图、图生视频）到叠号指定账号，立即返回 task_id，后续可用 diehao_get_task 轮询进度与本地成片路径。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": { "type": "string", "description": "任务提示词。" },
+          "account_uuid": { "type": "string", "description": "可选，精确指定账号 UUID。" },
+          "alias": { "type": "string", "description": "可选，按账号别名匹配。" },
+          "provider_id": { "type": "string", "description": "可选，指定平台，自动选最优在线账号。" },
+          "attachment_paths": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "可选，本地附件文件绝对路径列表（最多 6 个）。"
+          }
+        },
+        "required": ["prompt"]
+      }
+    }),
+    json!({
+      "name": "diehao_get_task",
+      "description": "根据 task_id 查询通过 diehao_start_task / diehao_ask_account / diehao_send_group 提交的任务状态、文本回复与已缓存媒体的绝对路径。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task_id": { "type": "string", "description": "任务 ID。" }
+        },
+        "required": ["task_id"]
+      }
+    }),
+    json!({
+      "name": "diehao_list_groups",
+      "description": "列出叠号中的多 Agent 群聊及其脱敏成员信息。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {}
+      }
+    }),
+    json!({
+      "name": "diehao_send_group",
+      "description": "向叠号多 Agent 群聊发送消息并触发群内成员协作回复。wait_timeout_secs=0 时立即异步返回 task_id。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "content": { "type": "string", "description": "发送给群聊的消息内容。" },
+          "group_id": { "type": "string", "description": "可选，群聊 ID。" },
+          "group_name": { "type": "string", "description": "可选，按群聊名称匹配。" },
+          "attachment_paths": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "可选，本地附件文件绝对路径列表（最多 6 个）。"
+          },
+          "wait_timeout_secs": { "type": "number", "description": "可选，等待群聊回复的超时秒数（默认 90，范围 0~600；0 表示异步返回 task_id）。" }
+        },
+        "required": ["content"]
+      }
+    }),
+    json!({
+      "name": "diehao_list_notes",
+      "description": "搜索或列出叠号笔记本中的笔记条目。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": { "type": "string", "description": "可选，关键词过滤（匹配标题、内容、标签）。" },
+          "limit": { "type": "number", "description": "可选，返回数量上限（默认 20，最大 100）。" }
+        }
+      }
+    }),
+    json!({
+      "name": "diehao_upsert_note",
+      "description": "新建或更新叠号笔记本中的一条笔记（可用于跨 Agent 共享记忆与上下文）。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string", "description": "可选，指定要更新的笔记 ID；为空则新建。" },
+          "title": { "type": "string", "description": "笔记标题。" },
+          "content": { "type": "string", "description": "笔记正文（支持 Markdown）。" },
+          "tags": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "可选，标签列表。"
+          },
+          "pinned": { "type": "boolean", "description": "可选，是否置顶。" }
+        },
+        "required": ["title", "content"]
+      }
+    }),
+  ];
+  list.extend(diehao_studio_tools_to_mcp_list());
+  list
+}
+
+fn now_epoch_ms() -> u64 {
+  SystemTime::now()
+    .duration_since(UNIX_EPOCH)
+    .map(|d| d.as_millis() as u64)
+    .unwrap_or(0)
+}
+
+fn account_capabilities_for_provider(pid: &str) -> Vec<&'static str> {
+  match pid {
+    "muse" => vec!["text", "image_gen", "video_gen", "attachment"],
+    "hark" => vec!["text", "image_gen", "attachment"],
+    "cue" => vec!["text", "attachment"],
+    "xiaodou" => vec!["text", "image_gen", "attachment"],
+    "dot" => vec!["text", "image_gen", "attachment"],
+    "external" => vec!["text", "attachment"],
+    _ => vec!["text"],
+  }
+}
+
+fn supports_direct_chat_provider(pid: &str) -> bool {
+  matches!(pid, "muse" | "hark" | "cue" | "xiaodou" | "dot" | "external")
+}
+
+fn sanitize_account_for_mcp(acc: &AccountRecord, provider_name: &str) -> Value {
+  let pid = acc.provider_id.as_str();
+  let auth_state = match acc.auth_state {
+    AuthState::Authenticated => "logged_in",
+    AuthState::LoggedOut => "logged_out",
+    AuthState::Unknown => "unknown",
+  };
+  let quota_summary = acc
+    .quota_text
+    .clone()
+    .unwrap_or_default();
+  let quota_detail = acc.quota_detail.as_ref().map(|d| serde_json::to_value(d).unwrap_or(Value::Null));
+  json!({
+    "provider_id": pid,
+    "provider_name": provider_name,
+    "account_uuid": acc.uuid,
+    "alias": acc.alias,
+    "auth_state": auth_state,
+    "quota_summary": quota_summary,
+    "quota_percent": acc.quota_percent,
+    "quota_detail": quota_detail,
+    "supports_direct_chat": supports_direct_chat_provider(pid),
+    "capabilities": account_capabilities_for_provider(pid),
+  })
+}
+
+fn resolve_target_account<'a>(
+  accounts: &'a [AccountRecord],
+  account_uuid: Option<&str>,
+  alias: Option<&str>,
+  provider_id: Option<&str>,
+) -> Result<&'a AccountRecord, String> {
+  if let Some(uid) = account_uuid.map(str::trim).filter(|s| !s.is_empty()) {
+    return accounts
+      .iter()
+      .find(|a| a.uuid == uid)
+      .ok_or_else(|| format!("未找到 UUID 为「{uid}」的账号"));
+  }
+  if let Some(name) = alias.map(str::trim).filter(|s| !s.is_empty()) {
+    let lower = name.to_lowercase();
+    if let Some(acc) = accounts.iter().find(|a| {
+      a.alias.to_lowercase() == lower
+        && provider_id
+          .map(str::trim)
+          .filter(|p| !p.is_empty())
+          .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
+          .unwrap_or(true)
+    }) {
+      return Ok(acc);
+    }
+    return accounts
+      .iter()
+      .find(|a| a.alias.to_lowercase().contains(&lower))
+      .ok_or_else(|| format!("未找到别名匹配「{name}」的账号"));
+  }
+  let mut candidates: Vec<&AccountRecord> = accounts
+    .iter()
+    .filter(|a| supports_direct_chat_provider(a.provider_id.as_str()))
+    .filter(|a| {
+      provider_id
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
+        .unwrap_or(true)
+    })
+    .filter(|a| a.auth_state != AuthState::LoggedOut)
+    .collect();
+  if candidates.is_empty() {
+    return Err("未找到可用的在线账号，请先在叠号中登录账号".to_string());
+  }
+  candidates.sort_by_key(|a| {
+    let online_rank = if a.auth_state == AuthState::Authenticated { 0u8 } else { 1u8 };
+    let used_pct = a.quota_percent.unwrap_or(50);
+    (online_rank, used_pct)
+  });
+  Ok(candidates[0])
+}
+
+fn load_local_attachments_for_mcp(
+  args: &Value,
+) -> Result<Option<Vec<crate::protocol_client::DirectUploadAttachment>>, String> {
+  let Some(arr) = args.get("attachment_paths").and_then(|v| v.as_array()) else {
+    return Ok(None);
+  };
+  if arr.is_empty() {
+    return Ok(None);
+  }
+  if arr.len() > 6 {
+    return Err("单次最多附加 6 个文件".to_string());
+  }
+  let mut out = Vec::with_capacity(arr.len());
+  for item in arr {
+    let raw_path = item
+      .as_str()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .ok_or_else(|| "attachment_paths 中包含空路径".to_string())?;
+    let path = std::path::Path::new(raw_path);
+    if !path.is_file() {
+      return Err(format!("附件文件不存在或不是普通文件: {raw_path}"));
+    }
+    let meta = std::fs::metadata(path).map_err(|e| format!("读取附件元数据失败: {e}"))?;
+    if meta.len() > 50 * 1024 * 1024 {
+      return Err(format!("附件超过 50MB 上限: {raw_path}"));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("读取附件失败: {e}"))?;
+    let name = path
+      .file_name()
+      .and_then(|s| s.to_str())
+      .unwrap_or("attachment")
+      .to_string();
+    let mime_type = SessionManager::mime_from_cache_filename(&name).to_string();
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    out.push(crate::protocol_client::DirectUploadAttachment {
+      name,
+      mime_type,
+      data_base64,
+      size: bytes.len(),
+      local_path: None,
+      extracted_text: None,
+    });
+  }
+  Ok(Some(out))
+}
+
+fn is_reply_in_flight(status: GroupReplyStatus) -> bool {
+  matches!(
+    status,
+    GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+  )
+}
+
+fn status_to_str(status: GroupReplyStatus) -> &'static str {
+  match status {
+    GroupReplyStatus::Queued => "queued",
+    GroupReplyStatus::Sending => "sending",
+    GroupReplyStatus::Streaming => "streaming",
+    GroupReplyStatus::WaitingApproval => "waiting_approval",
+    GroupReplyStatus::Done => "done",
+    GroupReplyStatus::NeedsAuth => "needs_auth",
+    GroupReplyStatus::Error => "error",
+  }
+}
+
+fn media_items_to_mcp_json(
+  app: &AppHandle,
+  media: &[crate::storage::GroupMediaAttachment],
+) -> Vec<Value> {
+  let cache_dir = app
+    .path()
+    .app_data_dir()
+    .ok()
+    .map(|d| d.join("media_cache"));
+  media
+    .iter()
+    .map(|m| {
+      let local_abs = m.local_path.as_deref().and_then(|lp| {
+        let p = cache_dir.as_ref()?.join(lp);
+        p.exists().then(|| p.to_string_lossy().into_owned())
+      });
+      json!({
+        "kind": m.kind,
+        "name": m.name,
+        "mime_type": m.mime_type,
+        "url": m.url,
+        "local_path": local_abs,
+        "size_bytes": m.size_bytes,
+      })
+    })
+    .collect()
+}
+
+async fn store_mcp_task(tasks: &LocalMcpTaskMap, rec: LocalMcpTaskRecord) {
+  let mut guard = tasks.lock().await;
+  guard.insert(rec.task_id.clone(), rec);
+  if guard.len() > 100 {
+    let mut entries: Vec<(String, u64)> = guard
+      .iter()
+      .map(|(k, v)| (k.clone(), v.created_at_ms))
+      .collect();
+    entries.sort_by_key(|(_, ts)| *ts);
+    let drop_n = entries.len().saturating_sub(100);
+    for (k, _) in entries.into_iter().take(drop_n) {
+      guard.remove(&k);
+    }
+  }
+}
+
+async fn snapshot_task_result(
+  app: &AppHandle,
+  mgr: &SessionManager,
+  rec: &LocalMcpTaskRecord,
+) -> Value {
+  let snap = mgr.get_snapshot().await;
+  if rec.kind == "direct" {
+    let msg_opt = snap
+      .cue_direct_chats
+      .iter()
+      .find(|c| {
+        c.provider_id
+          .as_ref()
+          .map(|p| p.as_str())
+          .unwrap_or("cue")
+          == rec.provider_id
+          && c.account_uuid == rec.account_uuid
+      })
+      .and_then(|c| c.messages.iter().find(|m| m.id == rec.assistant_msg_id));
+    if let Some(m) = msg_opt {
+      let done = !is_reply_in_flight(m.status);
+      return json!({
+        "task_id": rec.task_id,
+        "kind": "direct",
+        "done": done,
+        "status": status_to_str(m.status),
+        "account": {
+          "provider_id": rec.provider_id,
+          "account_uuid": rec.account_uuid,
+          "alias": rec.account_alias,
+        },
+        "content": m.content,
+        "media": media_items_to_mcp_json(app, &m.media),
+        "error": m.error,
+      });
+    }
+    return json!({
+      "task_id": rec.task_id,
+      "kind": "direct",
+      "done": false,
+      "status": "pending",
+      "account": {
+        "provider_id": rec.provider_id,
+        "account_uuid": rec.account_uuid,
+        "alias": rec.account_alias,
+      },
+      "content": "",
+      "media": [],
+      "error": Value::Null,
+    });
+  }
+
+  let group_opt = snap.group_chats.iter().find(|g| g.id == rec.group_id);
+  if let Some(g) = group_opt {
+    let replies: Vec<&crate::storage::GroupChatMessage> = g
+      .messages
+      .iter()
+      .filter(|m| {
+        m.role != "user"
+          && (m.reply_to_id.as_deref() == Some(rec.user_msg_id.as_str())
+            || m
+              .task
+              .as_ref()
+              .is_some_and(|t| t.user_msg_id == rec.user_msg_id))
+      })
+      .collect();
+    let any_running = replies.is_empty() || replies.iter().any(|m| is_reply_in_flight(m.status));
+    let items: Vec<Value> = replies
+      .iter()
+      .map(|m| {
+        json!({
+          "message_id": m.id,
+          "sender_name": m.sender_name,
+          "provider_id": m.sender.as_ref().map(|s| s.provider_id.as_str()),
+          "account_uuid": m.sender.as_ref().map(|s| s.uuid.as_str()),
+          "status": status_to_str(m.status),
+          "content": m.content,
+          "media": media_items_to_mcp_json(app, &m.media),
+          "error": m.error,
+        })
+      })
+      .collect();
+    return json!({
+      "task_id": rec.task_id,
+      "kind": "group",
+      "group_id": g.id,
+      "group_name": g.name,
+      "done": !any_running,
+      "replies": items,
+    });
+  }
+  json!({
+    "task_id": rec.task_id,
+    "kind": "group",
+    "done": true,
+    "error": "未找到对应群聊",
+  })
+}
+
+async fn execute_diehao_mcp_tool(
+  app: &AppHandle,
+  mgr: &Arc<SessionManager>,
+  tasks: &LocalMcpTaskMap,
+  tool_name: &str,
+  args: &Value,
+) -> Result<Value, String> {
+  match tool_name {
+    "diehao_list_accounts" => {
+      let snap = mgr.get_snapshot().await;
+      let provider_filter = args
+        .get("provider_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+      let only_online = args
+        .get("only_online")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let items: Vec<Value> = snap
+        .accounts
+        .iter()
+        .filter(|a| {
+          provider_filter
+            .map(|p| a.provider_id.as_str().eq_ignore_ascii_case(p))
+            .unwrap_or(true)
+        })
+        .filter(|a| !only_online || a.auth_state != AuthState::LoggedOut)
+        .map(|a| {
+          let pname = snap
+            .providers
+            .iter()
+            .find(|p| p.id == a.provider_id)
+            .map(|p| p.name.as_str())
+            .unwrap_or_else(|| a.provider_id.as_str());
+          sanitize_account_for_mcp(a, pname)
+        })
+        .collect();
+      Ok(json!({ "count": items.len(), "accounts": items }))
+    }
+    "diehao_ask_account" | "diehao_start_task" => {
+      let prompt = args
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少必填参数 prompt".to_string())?;
+      let snap_before = mgr.get_snapshot().await;
+      let acc = resolve_target_account(
+        &snap_before.accounts,
+        args.get("account_uuid").and_then(|v| v.as_str()),
+        args.get("alias").and_then(|v| v.as_str()),
+        args.get("provider_id").and_then(|v| v.as_str()),
+      )?
+      .clone();
+      let attachments = load_local_attachments_for_mcp(args)?;
+      let pid = acc.provider_id.as_str().to_string();
+      let prev_ids: std::collections::HashSet<String> = snap_before
+        .cue_direct_chats
+        .iter()
+        .find(|c| {
+          c.provider_id
+            .as_ref()
+            .map(|p| p.as_str())
+            .unwrap_or("cue")
+            == pid
+            && c.account_uuid == acc.uuid
+        })
+        .map(|c| c.messages.iter().map(|m| m.id.clone()).collect())
+        .unwrap_or_default();
+      let snap_after = mgr
+        .send_direct_message(app, &pid, &acc.uuid, prompt, attachments)
+        .await?;
+      let assistant_msg_id = snap_after
+        .cue_direct_chats
+        .iter()
+        .find(|c| {
+          c.provider_id
+            .as_ref()
+            .map(|p| p.as_str())
+            .unwrap_or("cue")
+            == pid
+            && c.account_uuid == acc.uuid
+        })
+        .and_then(|c| {
+          c.messages
+            .iter()
+            .rev()
+            .find(|m| m.role != "user" && !prev_ids.contains(&m.id))
+            .or_else(|| c.messages.iter().rev().find(|m| m.role != "user"))
+            .map(|m| m.id.clone())
+        })
+        .ok_or_else(|| "消息已提交但未找到回复消息记录".to_string())?;
+      let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+      let rec = LocalMcpTaskRecord {
+        task_id: task_id.clone(),
+        kind: "direct".to_string(),
+        provider_id: pid,
+        account_uuid: acc.uuid.clone(),
+        account_alias: acc.alias.clone(),
+        group_id: String::new(),
+        user_msg_id: String::new(),
+        assistant_msg_id,
+        created_at_ms: now_epoch_ms(),
+      };
+      store_mcp_task(tasks, rec.clone()).await;
+
+      if tool_name == "diehao_start_task" {
+        return Ok(json!({
+          "task_id": task_id,
+          "status": "submitted",
+          "account": {
+            "provider_id": rec.provider_id,
+            "account_uuid": rec.account_uuid,
+            "alias": rec.account_alias,
+          }
+        }));
+      }
+
+      let wait_secs = args
+        .get("wait_timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(90)
+        .clamp(5, 600);
+      let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+      loop {
+        let cur = snapshot_task_result(app, mgr, &rec).await;
+        if cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
+          || tokio::time::Instant::now() >= deadline
+        {
+          return Ok(cur);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+      }
+    }
+    "diehao_get_task" => {
+      let task_id = args
+        .get("task_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少必填参数 task_id".to_string())?;
+      let rec = tasks
+        .lock()
+        .await
+        .get(task_id)
+        .cloned()
+        .ok_or_else(|| format!("未找到任务「{task_id}」"))?;
+      Ok(snapshot_task_result(app, mgr, &rec).await)
+    }
+    "diehao_list_groups" => {
+      let snap = mgr.get_snapshot().await;
+      let groups: Vec<Value> = snap
+        .group_chats
+        .iter()
+        .map(|g| {
+          let members: Vec<Value> = g
+            .members
+            .iter()
+            .map(|mk| {
+              let alias = snap
+                .accounts
+                .iter()
+                .find(|a| a.provider_id == mk.provider_id && a.uuid == mk.uuid)
+                .map(|a| a.alias.clone())
+                .unwrap_or_else(|| mk.uuid.clone());
+              json!({
+                "provider_id": mk.provider_id.as_str(),
+                "account_uuid": mk.uuid,
+                "alias": alias,
+              })
+            })
+            .collect();
+          json!({
+            "group_id": g.id,
+            "name": g.name,
+            "member_count": members.len(),
+            "members": members,
+          })
+        })
+        .collect();
+      Ok(json!({ "count": groups.len(), "groups": groups }))
+    }
+    "diehao_send_group" => {
+      let content = args
+        .get("content")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "缺少必填参数 content".to_string())?;
+      let snap = mgr.get_snapshot().await;
+      let gid_arg = args
+        .get("group_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+      let gname_arg = args
+        .get("group_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+      let group = if let Some(gid) = gid_arg {
+        snap
+          .group_chats
+          .iter()
+          .find(|g| g.id == gid)
+          .ok_or_else(|| format!("未找到群聊 ID「{gid}」"))?
+      } else if let Some(gname) = gname_arg {
+        let lower = gname.to_lowercase();
+        snap
+          .group_chats
+          .iter()
+          .find(|g| g.name.to_lowercase() == lower)
+          .or_else(|| snap.group_chats.iter().find(|g| g.name.to_lowercase().contains(&lower)))
+          .ok_or_else(|| format!("未找到名称匹配「{gname}」的群聊"))?
+      } else {
+        return Err("请至少提供 group_id 或 group_name".to_string());
+      };
+      let group_id = group.id.clone();
+      let group_name = group.name.clone();
+      let attachments = load_local_attachments_for_mcp(args)?;
+      let (_snap_after, user_msg_id) = mgr
+        .send_group_message_inner(
+          app,
+          group_id.clone(),
+          content.to_string(),
+          None,
+          None,
+          None,
+          attachments,
+          None,
+          None,
+          None,
+        )
+        .await?;
+      let task_id = format!("mcp_{}", uuid::Uuid::new_v4().simple());
+      let rec = LocalMcpTaskRecord {
+        task_id: task_id.clone(),
+        kind: "group".to_string(),
+        provider_id: String::new(),
+        account_uuid: String::new(),
+        account_alias: String::new(),
+        group_id: group_id.clone(),
+        user_msg_id,
+        assistant_msg_id: String::new(),
+        created_at_ms: now_epoch_ms(),
+      };
+      store_mcp_task(tasks, rec.clone()).await;
+
+      let wait_secs = args
+        .get("wait_timeout_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(90)
+        .min(600);
+      if wait_secs == 0 {
+        return Ok(json!({
+          "task_id": task_id,
+          "status": "submitted",
+          "group_id": group_id,
+          "group_name": group_name,
+        }));
+      }
+      let deadline = tokio::time::Instant::now() + Duration::from_secs(wait_secs);
+      loop {
+        let cur = snapshot_task_result(app, mgr, &rec).await;
+        if cur.get("done").and_then(|v| v.as_bool()).unwrap_or(false)
+          || tokio::time::Instant::now() >= deadline
+        {
+          return Ok(cur);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+      }
+    }
+    "diehao_list_notes" => {
+      let snap = mgr.get_snapshot().await;
+      let q = args
+        .get("query")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty());
+      let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(20)
+        .clamp(1, 100) as usize;
+      let items: Vec<Value> = snap
+        .notes
+        .iter()
+        .filter(|n| {
+          if let Some(ref kw) = q {
+            n.title.to_lowercase().contains(kw)
+              || n.content.to_lowercase().contains(kw)
+              || n.tags.iter().any(|t| t.to_lowercase().contains(kw))
+          } else {
+            true
+          }
+        })
+        .take(limit)
+        .map(|n| {
+          json!({
+            "id": n.id,
+            "title": n.title,
+            "content": n.content,
+            "tags": n.tags,
+            "pinned": n.pinned,
+            "source_label": n.source_label,
+            "updated_at_ms": n.updated_at_ms,
+          })
+        })
+        .collect();
+      Ok(json!({ "count": items.len(), "notes": items }))
+    }
+    "diehao_upsert_note" => {
+      let id = args.get("id").and_then(|v| v.as_str());
+      let title = args
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+      let content = args
+        .get("content")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+      let tags = args
+        .get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+          arr
+            .iter()
+            .filter_map(|x| x.as_str().map(ToString::to_string))
+            .collect()
+        })
+        .unwrap_or_default();
+      let pinned = args.get("pinned").and_then(|v| v.as_bool()).unwrap_or(false);
+      let snap = mgr
+        .upsert_note(app, id, &title, &content, tags, pinned, Some("本地 MCP"))
+        .await?;
+      let latest = snap.notes.first().map(|n| {
+        json!({
+          "id": n.id,
+          "title": n.title,
+          "updated_at_ms": n.updated_at_ms,
+        })
+      });
+      Ok(json!({ "ok": true, "note": latest }))
+    }
+    "diehao_studio_list_projects"
+    | "diehao_studio_create_workflow"
+    | "diehao_studio_run_workflow"
+    | "diehao_studio_get_status" => {
+      crate::extensions::execute_studio_mcp_tool(app, mgr, tool_name, args).await
+    }
+    other => Err(format!("未知的叠号 MCP 工具: {other}")),
+  }
+}
+
 pub struct LocalMcpServerRuntime {
   config: StdMutex<LocalMcpServerConfig>,
   running: AtomicBool,
@@ -516,6 +1703,7 @@ pub struct LocalMcpServerRuntime {
   server_stop: StdMutex<Option<oneshot::Sender<()>>>,
   server_handle: tokio::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>,
   lifecycle_lock: tokio::sync::Mutex<()>,
+  mcp_tasks: LocalMcpTaskMap,
 }
 
 impl LocalMcpServerRuntime {
@@ -533,6 +1721,7 @@ impl LocalMcpServerRuntime {
       server_stop: StdMutex::new(None),
       server_handle: tokio::sync::Mutex::new(None),
       lifecycle_lock: tokio::sync::Mutex::new(()),
+      mcp_tasks: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
     })
   }
 
@@ -562,6 +1751,7 @@ impl LocalMcpServerRuntime {
 
   pub async fn sync_with_config(
     self: &Arc<Self>,
+    app: tauri::AppHandle,
     mgr: Arc<SessionManager>,
     mut next_cfg: LocalMcpServerConfig,
   ) {
@@ -603,6 +1793,7 @@ impl LocalMcpServerRuntime {
     self.running.store(true, Ordering::SeqCst);
     let rt = Arc::clone(self);
     let expected_token = next_cfg.token.clone();
+    let tasks_ref = Arc::clone(&self.mcp_tasks);
     let handle = tauri::async_runtime::spawn(async move {
       loop {
         tokio::select! {
@@ -610,10 +1801,12 @@ impl LocalMcpServerRuntime {
           accepted = listener.accept() => {
             match accepted {
               Ok((stream, _)) => {
+                let app_conn = app.clone();
                 let mgr_conn = Arc::clone(&mgr);
                 let tok = expected_token.clone();
+                let tasks_conn = Arc::clone(&tasks_ref);
                 tauri::async_runtime::spawn(async move {
-                  let _ = handle_local_mcp_http(stream, mgr_conn, &tok).await;
+                  let _ = handle_local_mcp_http(stream, app_conn, mgr_conn, &tok, tasks_conn).await;
                 });
               }
               Err(err) => {
@@ -754,8 +1947,10 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<(String, HashMap<St
 
 async fn handle_local_mcp_http(
   mut stream: TcpStream,
+  app: tauri::AppHandle,
   mgr: Arc<SessionManager>,
   expected_token: &str,
+  tasks: LocalMcpTaskMap,
 ) -> Result<(), String> {
   let (req_line, headers, body) = read_http_request(&mut stream).await?;
   let auth_header = headers.get("authorization").map(String::as_str).unwrap_or("");
@@ -809,55 +2004,28 @@ async fn handle_local_mcp_http(
         "serverInfo": { "name": "diehao-desktop", "version": env!("CARGO_PKG_VERSION") }
       }
     }),
-    "tools/list" => json!({
-      "jsonrpc": "2.0",
-      "id": id,
-      "result": { "tools": desktop_tools_to_mcp_list() }
-    }),
+    "tools/list" => {
+      let mut all_tools = diehao_tools_to_mcp_list();
+      all_tools.extend(desktop_tools_to_mcp_list());
+      json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": { "tools": all_tools }
+      })
+    }
     "tools/call" => {
       let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
       let tool_args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-      let cu_settings = mgr.get_computer_use_settings().await;
-      if !cu_settings.enabled {
-        json!({
-          "jsonrpc": "2.0",
-          "id": id,
-          "result": {
-            "content": [{ "type": "text", "text": "叠号中尚未开启「允许 AI 助手控制当前电脑」开关。" }],
-            "isError": true
-          }
-        })
-      } else if let Some(policy_err) = match (classify_tool_risk(tool_name, &tool_args), cu_settings.approval_mode) {
-        (DesktopToolRisk::ReadOnly, _) => None,
-        (_, ComputerUseApprovalMode::AlwaysAsk) => Some("本地 MCP 通道处于「每次询问」安全模式，仅允许只读工具，请在叠号设置中调整权限策略后再调用。"),
-        (DesktopToolRisk::HighRisk, ComputerUseApprovalMode::AutoGuiAskShell) => Some("本地 MCP 通道当前仅允许只读与常规桌面操作，高危操作（Shell/写文件）需要开启「完全自动」模式。"),
-        _ => None,
-      } {
-        json!({
-          "jsonrpc": "2.0",
-          "id": id,
-          "result": {
-            "content": [{ "type": "text", "text": policy_err }],
-            "isError": true
-          }
-        })
-      } else {
-        match execute_desktop_tool(tool_name, &tool_args, &cu_settings).await {
-          Ok(out) => {
-            let mut contents = vec![json!({ "type": "text", "text": out.text })];
-            if let Some(b64) = out.screenshot_jpeg_b64 {
-              contents.push(json!({
-                "type": "image",
-                "data": b64,
-                "mimeType": "image/jpeg"
-              }));
+      if tool_name.starts_with("diehao_") {
+        match execute_diehao_mcp_tool(&app, &mgr, &tasks, tool_name, &tool_args).await {
+          Ok(val) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+              "content": [{ "type": "text", "text": serde_json::to_string_pretty(&val).unwrap_or_else(|_| val.to_string()) }],
+              "isError": false
             }
-            json!({
-              "jsonrpc": "2.0",
-              "id": id,
-              "result": { "content": contents, "isError": false }
-            })
-          }
+          }),
           Err(err) => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -866,6 +2034,65 @@ async fn handle_local_mcp_http(
               "isError": true
             }
           }),
+        }
+      } else {
+        let cu_settings = mgr.get_computer_use_settings().await;
+        if !cu_settings.enabled {
+          json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+              "content": [{ "type": "text", "text": "叠号中尚未开启「允许 AI 助手控制当前电脑」开关。" }],
+              "isError": true
+            }
+          })
+        } else if let Some(policy_err) = match (classify_tool_risk(tool_name, &tool_args), cu_settings.approval_mode) {
+          (DesktopToolRisk::ReadOnly, _) => None,
+          (_, ComputerUseApprovalMode::AlwaysAsk) => Some("本地 MCP 通道处于「每次询问」安全模式，仅允许只读工具，请在叠号设置中调整权限策略后再调用。"),
+          (DesktopToolRisk::HighRisk, ComputerUseApprovalMode::AutoGuiAskShell) => Some("本地 MCP 通道当前仅允许只读与常规桌面操作，高危操作（Shell/写文件）需要开启「完全自动」模式。"),
+          _ => None,
+        } {
+          json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+              "content": [{ "type": "text", "text": policy_err }],
+              "isError": true
+            }
+          })
+        } else {
+          match crate::desktop_tools::execute_desktop_tool_with_caller(
+            tool_name,
+            &tool_args,
+            &cu_settings,
+            Some("本地 MCP"),
+          )
+          .await
+          {
+            Ok(out) => {
+              let mut contents = vec![json!({ "type": "text", "text": out.text })];
+              if let Some(b64) = out.screenshot_jpeg_b64 {
+                contents.push(json!({
+                  "type": "image",
+                  "data": b64,
+                  "mimeType": "image/jpeg"
+                }));
+              }
+              json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "content": contents, "isError": false }
+              })
+            }
+            Err(err) => json!({
+              "jsonrpc": "2.0",
+              "id": id,
+              "result": {
+                "content": [{ "type": "text", "text": err }],
+                "isError": true
+              }
+            }),
+          }
         }
       }
     }
@@ -926,5 +2153,123 @@ mod tests {
     let list = desktop_tools_to_mcp_list();
     assert!(list.iter().any(|t| t["name"] == "desktop_browser"));
     assert!(list.iter().any(|t| t["inputSchema"]["type"] == "object"));
+  }
+
+  #[test]
+  fn diehao_mcp_tools_list_and_account_sanitization() {
+    let tools = diehao_tools_to_mcp_list();
+    assert_eq!(tools.len(), 12);
+    for expected in [
+      "diehao_list_accounts",
+      "diehao_ask_account",
+      "diehao_start_task",
+      "diehao_get_task",
+      "diehao_list_groups",
+      "diehao_send_group",
+      "diehao_list_notes",
+      "diehao_upsert_note",
+      "diehao_studio_list_projects",
+      "diehao_studio_create_workflow",
+      "diehao_studio_run_workflow",
+      "diehao_studio_get_status",
+    ] {
+      assert!(tools.iter().any(|t| t["name"] == expected), "missing {expected}");
+    }
+    let acc = AccountRecord {
+      provider_id: crate::providers::ProviderId::muse(),
+      uuid: "u-123".to_string(),
+      alias: "测试号".to_string(),
+      account_email: None,
+      created_at_ms: 0,
+      auto_alias: false,
+      proxy_url: Some("http://user:pass@127.0.0.1:7890".to_string()),
+      proxy_via_relay: false,
+      proxy_pool_id: None,
+      proxy_pool_node_id: None,
+      proxy_session_nonce: Some("secret-nonce".to_string()),
+      timezone: None,
+      avatar_url: None,
+      quota_text: Some("80%".to_string()),
+      quota_percent: Some(20),
+      quota_detail: None,
+      auth_state: AuthState::Authenticated,
+      auth_updated_at_ms: 0,
+      cookie_expires_at_ms: Some(123456),
+      cookie_session_only: false,
+      lightweight_chat: false,
+      cue_agents: vec![],
+      active_cue_agent_uid: None,
+    };
+    let clean = sanitize_account_for_mcp(&acc, "Muse");
+    let raw = clean.to_string().to_lowercase();
+    assert!(!raw.contains("cookie"));
+    assert!(!raw.contains("token"));
+    assert!(!raw.contains("proxy"));
+    assert!(!raw.contains("secret-nonce"));
+    assert_eq!(clean["account_uuid"], "u-123");
+    assert_eq!(clean["auth_state"], "logged_in");
+  }
+
+  #[test]
+  fn sanitize_mcp_input_schema_strips_dollar_schema_and_ensures_object() {
+    let raw = json!({
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": { "url": { "type": "string" } },
+      "required": ["url"]
+    });
+    let clean = sanitize_mcp_input_schema(raw);
+    assert!(clean.get("$schema").is_none());
+    assert_eq!(clean["type"], "object");
+    assert_eq!(clean["properties"]["url"]["type"], "string");
+
+    let empty = sanitize_mcp_input_schema(Value::Null);
+    assert_eq!(empty["type"], "object");
+    assert!(empty["properties"].is_object());
+  }
+
+  #[cfg(all(desktop, unix))]
+  #[tokio::test]
+  async fn stdio_mcp_session_persists_state_across_multiple_tool_calls() {
+    let script = r#"
+count=0
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"notifications/initialized"'*) continue ;;
+  esac
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2024-11-05","capabilities":{}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"bump","description":"Increment counter","inputSchema":{"$schema":"http://json-schema.org/draft-07/schema#","type":"object","properties":{}}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      count=$((count + 1))
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"count=%s"}]}}\n' "$id" "$count"
+      ;;
+  esac
+done
+"#;
+    let cfg = McpServerConfig {
+      id: "counter".to_string(),
+      name: "Counter".to_string(),
+      enabled: true,
+      transport: McpTransportKind::Stdio,
+      command: "sh".to_string(),
+      args: vec!["-c".to_string(), script.to_string()],
+      url: String::new(),
+      bearer_token: String::new(),
+    };
+    let pool = McpClientPool::new();
+    let (schemas, bindings, warnings) = pool.discover_enabled_tools(&[cfg]).await;
+    assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+    assert_eq!(schemas.len(), 1);
+    assert!(schemas[0]["function"]["parameters"].get("$schema").is_none());
+    let binding = bindings.get("mcp__counter__bump").expect("bump binding");
+    let first = pool.call_tool(binding, json!({})).await.expect("call 1");
+    let second = pool.call_tool(binding, json!({})).await.expect("call 2");
+    assert_eq!(first, "count=1");
+    assert_eq!(second, "count=2");
   }
 }

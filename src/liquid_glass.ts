@@ -8,6 +8,7 @@ export interface LiquidRect {
 export interface LiquidLensOptions {
   axis: "x" | "y";
   goo?: boolean;
+  magnify?: boolean;
   stiffness?: number;
   damping?: number;
   itemSelector: string;
@@ -21,9 +22,15 @@ interface PersistedLensState {
   rect: LiquidRect;
 }
 
+interface ActiveMorphState {
+  rafId: number;
+  resolve?: () => void;
+  overlayEl?: HTMLElement | null;
+}
+
 const persistedLensMap = new Map<string, PersistedLensState>();
 const activeLensCleanup = new Map<string, () => void>();
-const activeMorphRafs = new WeakMap<HTMLElement, number>();
+const activeMorphRafs = new WeakMap<HTMLElement, ActiveMorphState>();
 
 let cachedReducedMotionQuery: MediaQueryList | null = null;
 function getReducedMotionQuery(): MediaQueryList | null {
@@ -96,9 +103,16 @@ export function attachLiquidLens(
   let rects: LiquidRect[] = [];
   const measure = (): void => {
     const base = container.getBoundingClientRect();
+    const scrollLeft = container.scrollLeft;
+    const scrollTop = container.scrollTop;
     rects = items.map((el) => {
       const r = el.getBoundingClientRect();
-      return { x: r.left - base.left, y: r.top - base.top, w: r.width, h: r.height };
+      return {
+        x: r.left - base.left + scrollLeft,
+        y: r.top - base.top + scrollTop,
+        w: r.width,
+        h: r.height,
+      };
     });
   };
   measure();
@@ -159,7 +173,7 @@ export function attachLiquidLens(
   };
 
   const updateIconMagnify = (): void => {
-    if (isLiquidReducedMotion()) return;
+    if (opts.magnify === false || isLiquidReducedMotion()) return;
     const lensCenter = opts.axis === "x" ? cur.x + cur.w / 2 : cur.y + cur.h / 2;
     for (let i = 0; i < icons.length; i++) {
       const r = rects[i];
@@ -407,10 +421,14 @@ function cubicBezierY(t: number, p1x: number, p1y: number, p2x: number, p2y: num
 }
 
 function cancelMorph(el: HTMLElement): void {
-  const id = activeMorphRafs.get(el);
-  if (id) {
-    cancelAnimationFrame(id);
+  const state = activeMorphRafs.get(el);
+  if (state) {
+    cancelAnimationFrame(state.rafId);
     activeMorphRafs.delete(el);
+    if (state.overlayEl) {
+      state.overlayEl.style.backgroundColor = "";
+    }
+    state.resolve?.();
   }
 }
 
@@ -472,7 +490,7 @@ export function animateModalMorphOpen(
     }
 
     if (t < 1) {
-      activeMorphRafs.set(cardEl, requestAnimationFrame(frame));
+      activeMorphRafs.set(cardEl, { rafId: requestAnimationFrame(frame) });
     } else {
       cardEl.style.transform = "";
       cardEl.style.opacity = "";
@@ -482,7 +500,7 @@ export function animateModalMorphOpen(
     }
   };
 
-  activeMorphRafs.set(cardEl, requestAnimationFrame(frame));
+  activeMorphRafs.set(cardEl, { rafId: requestAnimationFrame(frame) });
 }
 
 export function animateModalMorphClose(
@@ -514,6 +532,18 @@ export function animateModalMorphClose(
   const sy = Math.max(0.08, Math.min(1, toRect.height / Math.max(1, targetRect.height)));
   const duration = isLiquidPerfMode() ? 110 : 210;
   const start = performance.now();
+  const overlayEl = cardEl.closest<HTMLElement>(".inline-modal");
+  let overlayBgRgba: [number, number, number, number] | null = null;
+  if (overlayEl) {
+    const bg = getComputedStyle(overlayEl).backgroundColor;
+    const m = bg.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/);
+    if (m) {
+      const a = m[4] !== undefined ? Number(m[4]) : 1;
+      if (a > 0) {
+        overlayBgRgba = [Number(m[1]), Number(m[2]), Number(m[3]), a];
+      }
+    }
+  }
 
   return new Promise<void>((resolve) => {
     const frame = (now: number): void => {
@@ -526,14 +556,29 @@ export function animateModalMorphClose(
       const curSy = 1 + (sy - 1) * p;
       cardEl.style.transform = `translate3d(${x}px, ${y}px, 0) scale(${curSx}, ${curSy})`;
       cardEl.style.opacity = String(Math.max(0, 1 - p * 1.15));
+      if (overlayEl && overlayBgRgba) {
+        const nextAlpha = Math.max(0, overlayBgRgba[3] * (1 - p));
+        overlayEl.style.backgroundColor = `rgba(${overlayBgRgba[0]}, ${overlayBgRgba[1]}, ${overlayBgRgba[2]}, ${nextAlpha.toFixed(3)})`;
+      }
 
       if (t < 1) {
-        activeMorphRafs.set(cardEl, requestAnimationFrame(frame));
+        activeMorphRafs.set(cardEl, {
+          rafId: requestAnimationFrame(frame),
+          resolve,
+          overlayEl,
+        });
       } else {
         activeMorphRafs.delete(cardEl);
+        if (overlayEl) {
+          overlayEl.style.backgroundColor = "";
+        }
         resolve();
       }
     };
-    activeMorphRafs.set(cardEl, requestAnimationFrame(frame));
+    activeMorphRafs.set(cardEl, {
+      rafId: requestAnimationFrame(frame),
+      resolve,
+      overlayEl,
+    });
   });
 }

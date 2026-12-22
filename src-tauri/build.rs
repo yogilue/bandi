@@ -1,5 +1,6 @@
 const APP_COMMANDS: &[&str] = &[
   "get_manager_state",
+  "mark_manager_ui_painted",
   "select_provider",
   "add_account",
   "rename_account",
@@ -28,6 +29,8 @@ const APP_COMMANDS: &[&str] = &[
   "cancel_dot_browser_login",
   "complete_dot_oauth_callback",
   "logout_dot_account",
+  "start_gemini_browser_login",
+  "cancel_gemini_browser_login",
   "send_xiaodou_sms_code",
   "login_xiaodou_sms_code",
   "open_xiaodou_sso_login",
@@ -58,6 +61,8 @@ const APP_COMMANDS: &[&str] = &[
   "pick_download_directory",
   "switch_account",
   "set_modal_active",
+  "focus_manager_webview",
+  "open_muse_network_url",
   "set_ui_zoom",
   "set_desktop_drawer_open",
   "set_desktop_left_pane_width",
@@ -68,6 +73,7 @@ const APP_COMMANDS: &[&str] = &[
   "dismiss_notice",
   "trigger_quota_sync",
   "update_app_settings",
+  "translate_text",
   "test_reply_notification",
   "switch_direct_chat_topic",
   "delete_direct_chat_topic",
@@ -95,6 +101,9 @@ const APP_COMMANDS: &[&str] = &[
   "load_cached_media",
   "load_chat_history",
   "save_cached_media_to_downloads",
+  "save_media_url_to_downloads",
+  "stage_dropped_attachment_chunk",
+  "apply_studio_workflow_from_chat",
   "sync_group_message_reply",
   "clear_group_messages",
   "start_group_new_topic",
@@ -110,6 +119,15 @@ const APP_COMMANDS: &[&str] = &[
   "check_for_updates",
   "download_and_install_update",
   "get_community_qr",
+  "get_special_thanks",
+  "get_sponsors",
+  "get_current_lottery",
+  "get_my_wins",
+  "claim_lottery_win",
+  "join_lottery",
+  "send_account_email_code",
+  "bind_account_email",
+  "record_telemetry_feature",
   "window_control",
   "open_external_url",
   "export_sync_bundle",
@@ -134,6 +152,11 @@ const APP_COMMANDS: &[&str] = &[
   "self_hosted_sync_revoke_device",
   "self_hosted_sync_logout",
   "self_hosted_sync_pull_events_now",
+  "account_auth",
+  "account_refresh_profile",
+  "account_list_devices",
+  "account_revoke_device",
+  "account_logout",
   "get_browser_bridge_status",
   "update_browser_bridge_config",
   "open_browser_extension_dir",
@@ -154,9 +177,66 @@ const APP_COMMANDS: &[&str] = &[
   "delete_mcp_server",
   "test_mcp_server",
   "pick_local_attachment_files",
+  "stop_group_relay",
 ];
 
+fn inject_local_build_env() {
+  const KEYS: &[&str] = &["DIEHAO_SERVER_URL", "DIEHAO_PRO_PUBLIC_KEY_B64", "MAAM_RELAY_URL"];
+  for key in KEYS {
+    println!("cargo:rerun-if-env-changed={key}");
+  }
+  println!("cargo:rerun-if-changed=src/extensions_local/pro.env");
+  println!("cargo:rerun-if-changed=../.env.local");
+
+  let mut resolved = std::collections::HashMap::<String, String>::new();
+  for env_path in ["src/extensions_local/pro.env", "../.env.local"] {
+    let Ok(raw) = std::fs::read_to_string(env_path) else {
+      continue;
+    };
+    for line in raw.lines() {
+      let trimmed = line.trim();
+      if trimmed.is_empty() || trimmed.starts_with('#') {
+        continue;
+      }
+      let trimmed = trimmed.strip_prefix("export ").map(str::trim).unwrap_or(trimmed);
+      let Some((k, v)) = trimmed.split_once('=') else {
+        continue;
+      };
+      let k = k.trim();
+      if !KEYS.contains(&k) {
+        continue;
+      }
+      let mut val = v.trim();
+      if (val.starts_with('"') && val.ends_with('"')) || (val.starts_with('\'') && val.ends_with('\'')) {
+        if val.len() >= 2 {
+          val = &val[1..val.len() - 1];
+        }
+      }
+      let val = val.trim();
+      if !val.is_empty() {
+        resolved.insert(k.to_string(), val.to_string());
+      }
+    }
+  }
+
+  for key in KEYS {
+    let from_process = std::env::var(key).ok().map(|s| !s.trim().is_empty()).unwrap_or(false);
+    if !from_process {
+      if let Some(val) = resolved.get(*key) {
+        println!("cargo:rustc-env={key}={val}");
+      }
+    }
+  }
+}
+
 fn main() {
+  inject_local_build_env();
+  if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("android") {
+    let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    if matches!(arch.as_str(), "aarch64" | "x86_64") {
+      println!("cargo:rustc-link-arg=-Wl,-z,max-page-size=16384");
+    }
+  }
   if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("ios") {
     let out_dir = std::env::var("OUT_DIR").expect("missing OUT_DIR");
     let target = std::env::var("TARGET").expect("missing TARGET");

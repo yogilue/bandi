@@ -119,6 +119,28 @@ fn is_download_url_for_configured_slug(slug: Option<&str>, url: &str) -> bool {
   segments.any(|segment| !segment.is_empty())
 }
 
+const RAW_SERVER_URL: &str = match option_env!("DIEHAO_SERVER_URL") {
+  Some(v) => v,
+  None => "",
+};
+
+fn is_allowed_http_loopback(url: &Url) -> bool {
+  url.scheme() == "http"
+    && url
+      .host_str()
+      .is_some_and(|h| h.eq_ignore_ascii_case("127.0.0.1") || h.eq_ignore_ascii_case("localhost"))
+}
+
+fn server_thanks_url() -> Option<String> {
+  let clean = RAW_SERVER_URL.trim().trim_end_matches('/');
+  let parsed = Url::parse(clean).ok()?;
+  if parsed.scheme() == "https" || is_allowed_http_loopback(&parsed) {
+    Some(format!("{clean}/v1/thanks/latest"))
+  } else {
+    None
+  }
+}
+
 static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 struct UpdateLockGuard;
@@ -464,6 +486,34 @@ async fn fetch_text_with_status(
   }
 }
 
+fn manifest_to_update_result(
+  current_version: &str,
+  platform_key: &str,
+  releases_url: &str,
+  manifest: LatestManifest,
+) -> Option<UpdateCheckResult> {
+  let latest_version = clean_version(&manifest.version).to_string();
+  if latest_version.is_empty() {
+    return None;
+  }
+  let asset = manifest.platforms.get(platform_key);
+  let has_update = is_newer_version(current_version, &latest_version);
+  Some(UpdateCheckResult {
+    current_version: current_version.to_string(),
+    latest_version,
+    has_update,
+    release_notes: manifest.notes,
+    pub_date: manifest.pub_date,
+    download_url: asset.map(|a| a.url.clone()),
+    sha256: asset.and_then(|a| extract_sha256_digest(a.sha256.as_deref())),
+    filename: asset.and_then(|a| a.filename.clone()),
+    size: asset.and_then(|a| a.size),
+    release_page_url: manifest
+      .release_page_url
+      .unwrap_or_else(|| releases_url.to_string()),
+  })
+}
+
 pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, String> {
   let package_version = app.package_info().version.to_string();
   let current_version = current_fork_version(&package_version);
@@ -491,27 +541,11 @@ pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, Str
     fetch_text_with_status(app, &manifest_url, &user_agent, Some("application/json")).await
   {
     if let Ok(manifest) = serde_json::from_str::<LatestManifest>(&body) {
-      let latest_version = clean_version(&manifest.version).to_string();
-      let asset = manifest.platforms.get(platform_key);
-      let has_update = is_newer_version(&current_version, &latest_version);
-      return Ok(UpdateCheckResult {
-        current_version: current_version.clone(),
-        latest_version: if latest_version.is_empty() {
-          current_version.clone()
-        } else {
-          latest_version
-        },
-        has_update,
-        release_notes: manifest.notes,
-        pub_date: manifest.pub_date,
-        download_url: asset.map(|a| a.url.clone()),
-        sha256: asset.and_then(|a| extract_sha256_digest(a.sha256.as_deref())),
-        filename: asset.and_then(|a| a.filename.clone()),
-        size: asset.and_then(|a| a.size),
-        release_page_url: manifest
-          .release_page_url
-          .unwrap_or_else(|| releases_url.clone()),
-      });
+      if let Some(res) =
+        manifest_to_update_result(&current_version, platform_key, &releases_url, manifest)
+      {
+        return Ok(res);
+      }
     }
   }
 
@@ -1112,7 +1146,10 @@ pub struct CommunityQrInfo {
   pub subtitle: String,
   pub qr_data_url: Option<String>,
   pub wechat_qr_data_url: Option<String>,
+  pub qr2_data_url: Option<String>,
+  pub wechat_qr2_data_url: Option<String>,
   pub wechat_id: String,
+  pub qq_group2: String,
   pub telegram_url: String,
   pub group_tip: String,
   pub github_url: String,
@@ -1127,7 +1164,10 @@ struct RemoteCommunityConfig {
   subtitle: Option<String>,
   qr_url: Option<String>,
   wechat_qr_url: Option<String>,
+  qr_url2: Option<String>,
+  wechat_qr_url2: Option<String>,
   wechat_id: Option<String>,
+  qq_group2: Option<String>,
   telegram_url: Option<String>,
   group_tip: Option<String>,
   github_url: Option<String>,
@@ -1140,9 +1180,12 @@ fn fallback_community_qr() -> CommunityQrInfo {
     subtitle: "问题反馈 · 许愿新 AI 平台适配 · 交流多账号玩法".to_string(),
     qr_data_url: None,
     wechat_qr_data_url: None,
-    wechat_id: "1134249277".to_string(),
+    qr2_data_url: None,
+    wechat_qr2_data_url: None,
+    wechat_id: "550964438".to_string(),
+    qq_group2: "1138663613".to_string(),
     telegram_url: COMMUNITY_TELEGRAM_URL.to_string(),
-    group_tip: "可扫码加入 QQ 群（群号 1134249277）或微信群，也可直接加入 Telegram 群组。".to_string(),
+    group_tip: "1/2群已满：QQ 可加 3群 1138663613，微信可扫码加入 4群 / 添加作者 QQ 550964438 或个人微信。".to_string(),
     github_url: COMMUNITY_DISCUSSIONS_URL.to_string(),
     updated_at: None,
     source: "fallback".to_string(),
@@ -1240,6 +1283,9 @@ async fn load_remote_community_qr() -> Result<CommunityQrInfo, String> {
   if let Some(v) = cfg.wechat_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
     info.wechat_id = v;
   }
+  if let Some(v) = cfg.qq_group2.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+    info.qq_group2 = v;
+  }
   if let Some(v) = cfg
     .telegram_url
     .map(|s| s.trim().to_string())
@@ -1259,8 +1305,16 @@ async fn load_remote_community_qr() -> Result<CommunityQrInfo, String> {
   }
   info.updated_at = cfg.updated_at.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
 
-  info.qr_data_url = fetch_qr_image_data_url(&client, cfg.qr_url).await;
-  info.wechat_qr_data_url = fetch_qr_image_data_url(&client, cfg.wechat_qr_url).await;
+  let (qr_data_url, wechat_qr_data_url, qr2_data_url, wechat_qr2_data_url) = tokio::join!(
+    fetch_qr_image_data_url(&client, cfg.qr_url),
+    fetch_qr_image_data_url(&client, cfg.wechat_qr_url),
+    fetch_qr_image_data_url(&client, cfg.qr_url2),
+    fetch_qr_image_data_url(&client, cfg.wechat_qr_url2)
+  );
+  info.qr_data_url = qr_data_url;
+  info.wechat_qr_data_url = wechat_qr_data_url;
+  info.qr2_data_url = qr2_data_url;
+  info.wechat_qr2_data_url = wechat_qr2_data_url;
   info.source = "remote".to_string();
   Ok(info)
 }
@@ -1507,5 +1561,409 @@ mod fork_update_tests {
     assert!(is_newer_version("0.8.0.2", "0.8.1.1"));
     assert!(!is_newer_version("0.8.0.2", "0.8.0.2"));
     assert!(!is_newer_version("0.8.0.2", "0.8.0.1"));
+  }
+}
+
+const SPECIAL_THANKS_JSON_URL: &str =
+  "https://raw.githubusercontent.com/ldjx7/multi-agent-account-manager/main/thanks.json";
+const MAX_THANKS_AVATAR_BYTES: usize = 512 * 1024;
+static SPECIAL_THANKS_CACHE: tokio::sync::OnceCell<
+  tokio::sync::Mutex<Option<(std::time::Instant, SpecialThanksInfo)>>,
+> = tokio::sync::OnceCell::const_new();
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecialThanksItem {
+  pub name: String,
+  pub avatar_data_url: Option<String>,
+  pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpecialThanksInfo {
+  pub title: String,
+  pub subtitle: String,
+  pub footer_tip: String,
+  pub updated_at: Option<String>,
+  pub qq: Vec<SpecialThanksItem>,
+  pub wechat: Vec<SpecialThanksItem>,
+  pub alipay: Vec<SpecialThanksItem>,
+  pub binance: Vec<SpecialThanksItem>,
+  pub source: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteThanksEntry {
+  #[serde(default)]
+  name: String,
+  #[serde(default)]
+  avatar_url: Option<String>,
+  #[serde(default)]
+  qq: Option<String>,
+  #[serde(default)]
+  note: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteThanksConfig {
+  #[serde(default)]
+  title: Option<String>,
+  #[serde(default)]
+  subtitle: Option<String>,
+  #[serde(default)]
+  footer_tip: Option<String>,
+  #[serde(default)]
+  updated_at: Option<String>,
+  #[serde(default)]
+  qq: Vec<RemoteThanksEntry>,
+  #[serde(default)]
+  wechat: Vec<RemoteThanksEntry>,
+  #[serde(default)]
+  alipay: Vec<RemoteThanksEntry>,
+  #[serde(default)]
+  binance: Vec<RemoteThanksEntry>,
+}
+
+async fn fetch_avatar_image_data_url(
+  client: &reqwest::Client,
+  raw_url: Option<String>,
+) -> Option<String> {
+  let clean = raw_url.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())?;
+  let lower = clean.to_ascii_lowercase();
+  if lower.starts_with("data:image/") {
+    if clean.len() <= MAX_THANKS_AVATAR_BYTES * 2
+      && (lower.starts_with("data:image/png;")
+        || lower.starts_with("data:image/jpeg;")
+        || lower.starts_with("data:image/jpg;")
+        || lower.starts_with("data:image/webp;")
+        || lower.starts_with("data:image/gif;"))
+    {
+      return Some(clean);
+    }
+    return None;
+  }
+  let parsed = Url::parse(&clean).ok()?;
+  if parsed.scheme() != "https" && !is_allowed_http_loopback(&parsed) {
+    return None;
+  }
+  let resp = client.get(parsed).send().await.ok()?;
+  if !resp.status().is_success() {
+    return None;
+  }
+  let ct = resp
+    .headers()
+    .get(reqwest::header::CONTENT_TYPE)
+    .and_then(|v| v.to_str().ok())
+    .map(ToString::to_string);
+  let bytes = resp.bytes().await.ok()?;
+  if bytes.is_empty() || bytes.len() > MAX_THANKS_AVATAR_BYTES {
+    return None;
+  }
+  let mime = detect_qr_mime(ct.as_deref(), &bytes)?;
+  use base64::Engine as _;
+  let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+  Some(format!("data:{mime};base64,{encoded}"))
+}
+
+fn resolve_thanks_avatar_url(entry: &RemoteThanksEntry, is_qq: bool) -> Option<String> {
+  if let Some(u) = entry
+    .avatar_url
+    .as_deref()
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+  {
+    return Some(u.to_string());
+  }
+  if is_qq {
+    if let Some(qq_num) = entry
+      .qq
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| (5..=15).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+      return Some(format!("https://q1.qlogo.cn/g?b=qq&nk={qq_num}&s=100"));
+    }
+  }
+  None
+}
+
+async fn resolve_thanks_entries(
+  client: &reqwest::Client,
+  entries: Vec<RemoteThanksEntry>,
+  is_qq: bool,
+) -> Vec<SpecialThanksItem> {
+  use futures_util::stream::{self, StreamExt};
+
+  let filtered: Vec<(usize, RemoteThanksEntry, Option<String>)> = entries
+    .into_iter()
+    .filter(|e| !e.name.trim().is_empty())
+    .take(120)
+    .enumerate()
+    .map(|(idx, e)| {
+      let url = resolve_thanks_avatar_url(&e, is_qq);
+      (idx, e, url)
+    })
+    .collect();
+
+  let mut results = stream::iter(filtered.into_iter().map(|(idx, entry, avatar_url)| {
+    let cli = client.clone();
+    async move {
+      let avatar_data_url = fetch_avatar_image_data_url(&cli, avatar_url).await;
+      let item = SpecialThanksItem {
+        name: entry.name.trim().chars().take(40).collect(),
+        avatar_data_url,
+        note: entry
+          .note
+          .map(|s| s.trim().chars().take(80).collect::<String>())
+          .filter(|s| !s.is_empty()),
+      };
+      (idx, item)
+    }
+  }))
+  .buffer_unordered(8)
+  .collect::<Vec<_>>()
+  .await;
+
+  results.sort_by_key(|(idx, _)| *idx);
+  results.into_iter().map(|(_, item)| item).collect()
+}
+
+fn build_thanks_base(cfg: &RemoteThanksConfig, source: &str) -> SpecialThanksInfo {
+  SpecialThanksInfo {
+    title: cfg
+      .title
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .unwrap_or("特别感谢")
+      .to_string(),
+    subtitle: cfg
+      .subtitle
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .unwrap_or("感谢每一位赞赏与支持「叠号」的朋友")
+      .to_string(),
+    footer_tip: cfg
+      .footer_tip
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .unwrap_or("排名不分先后，名单持续更新中；头像与昵称从远端配置实时同步。")
+      .to_string(),
+    updated_at: cfg
+      .updated_at
+      .as_deref()
+      .map(str::trim)
+      .filter(|s| !s.is_empty())
+      .map(ToString::to_string),
+    qq: Vec::new(),
+    wechat: Vec::new(),
+    alipay: Vec::new(),
+    binance: Vec::new(),
+    source: source.to_string(),
+  }
+}
+
+fn fallback_special_thanks() -> SpecialThanksInfo {
+  let cfg = serde_json::from_str::<RemoteThanksConfig>(include_str!("../../thanks.json"))
+    .unwrap_or_default();
+  let mut info = build_thanks_base(&cfg, "fallback");
+  let map_plain = |entries: Vec<RemoteThanksEntry>| {
+    entries
+      .into_iter()
+      .filter(|e| !e.name.trim().is_empty())
+      .take(120)
+      .map(|e| SpecialThanksItem {
+        name: e.name.trim().chars().take(40).collect(),
+        avatar_data_url: None,
+        note: e
+          .note
+          .map(|s| s.trim().chars().take(80).collect::<String>())
+          .filter(|s| !s.is_empty()),
+      })
+      .collect()
+  };
+  info.qq = map_plain(cfg.qq);
+  info.wechat = map_plain(cfg.wechat);
+  info.alipay = map_plain(cfg.alipay);
+  info.binance = map_plain(cfg.binance);
+  info
+}
+
+fn parse_remote_thanks_config(val: serde_json::Value) -> Result<RemoteThanksConfig, String> {
+  let inner = match val.get("thanks") {
+    Some(v) if v.is_object() => v.clone(),
+    _ => val,
+  };
+  serde_json::from_value::<RemoteThanksConfig>(inner)
+    .map_err(|e| format!("解析特别感谢名单失败: {e}"))
+}
+
+async fn load_remote_special_thanks() -> Result<SpecialThanksInfo, String> {
+  let override_url = std::env::var("MAAM_SPECIAL_THANKS_URL")
+    .ok()
+    .map(|v| v.trim().to_string())
+    .filter(|v| !v.is_empty());
+
+  let mut candidates: Vec<(String, &'static str)> = Vec::new();
+  if let Some(url) = override_url {
+    candidates.push((url, "remote"));
+  } else {
+    if let Some(url) = server_thanks_url() {
+      candidates.push((url, "server"));
+    }
+    candidates.push((SPECIAL_THANKS_JSON_URL.to_string(), "remote"));
+  }
+
+  let client = build_http_client(
+    &format!("multi-agent-account-manager/{}", env!("CARGO_PKG_VERSION")),
+    6,
+  )?;
+
+  let mut last_err = "未能获取特别感谢名单".to_string();
+  for (config_url, source_tag) in candidates {
+    let Ok(parsed) = Url::parse(&config_url) else {
+      last_err = "无效的特别感谢配置地址".to_string();
+      continue;
+    };
+    if parsed.scheme() != "https" && !is_allowed_http_loopback(&parsed) {
+      last_err = "仅支持 HTTPS 远程配置".to_string();
+      continue;
+    }
+
+    let resp = match client.get(parsed).send().await {
+      Ok(r) => r,
+      Err(e) => {
+        last_err = format!("拉取特别感谢名单失败: {e}");
+        continue;
+      }
+    };
+    if !resp.status().is_success() {
+      last_err = format!("拉取特别感谢名单返回 {}", resp.status());
+      continue;
+    }
+    let val = match resp.json::<serde_json::Value>().await {
+      Ok(v) => v,
+      Err(e) => {
+        last_err = format!("解析特别感谢名单失败: {e}");
+        continue;
+      }
+    };
+    let cfg = match parse_remote_thanks_config(val) {
+      Ok(c) => c,
+      Err(e) => {
+        last_err = e;
+        continue;
+      }
+    };
+
+    let mut info = build_thanks_base(&cfg, source_tag);
+    let (qq, wechat, alipay, binance) = tokio::join!(
+      resolve_thanks_entries(&client, cfg.qq, true),
+      resolve_thanks_entries(&client, cfg.wechat, false),
+      resolve_thanks_entries(&client, cfg.alipay, false),
+      resolve_thanks_entries(&client, cfg.binance, false)
+    );
+    info.qq = qq;
+    info.wechat = wechat;
+    info.alipay = alipay;
+    info.binance = binance;
+    return Ok(info);
+  }
+
+  Err(last_err)
+}
+
+fn special_thanks_has_entries(info: &SpecialThanksInfo) -> bool {
+  !info.qq.is_empty()
+    || !info.wechat.is_empty()
+    || !info.alipay.is_empty()
+    || !info.binance.is_empty()
+}
+
+pub async fn fetch_special_thanks(force: bool) -> Result<SpecialThanksInfo, String> {
+  let cache_lock = SPECIAL_THANKS_CACHE
+    .get_or_init(|| async { tokio::sync::Mutex::new(None) })
+    .await;
+  if !force {
+    let guard = cache_lock.lock().await;
+    if let Some((fetched_at, ref cached)) = *guard {
+      let ttl = if cached.source != "fallback" && special_thanks_has_entries(cached) {
+        std::time::Duration::from_secs(600)
+      } else {
+        std::time::Duration::from_secs(30)
+      };
+      if fetched_at.elapsed() < ttl {
+        return Ok(cached.clone());
+      }
+    }
+  }
+
+  let info = match load_remote_special_thanks().await {
+    Ok(remote) => remote,
+    Err(_) => fallback_special_thanks(),
+  };
+  let mut guard = cache_lock.lock().await;
+  *guard = Some((std::time::Instant::now(), info.clone()));
+  Ok(info)
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn parse_special_thanks_and_qq_avatar_fallback() {
+    let raw = r#"{
+      "title": "特别感谢",
+      "qq": [{ "name": "QQ赞赏者B", "qq": "12345678" }],
+      "wechat": [{ "name": "微信赞赏者A", "avatarUrl": "https://example.com/a.png", "note": "加油" }],
+      "alipay": [{ "name": "支付宝赞赏者D", "avatarUrl": "https://example.com/d.png" }],
+      "binance": [{ "name": "币安赞赏者C" }]
+    }"#;
+    let cfg: RemoteThanksConfig = serde_json::from_str(raw).expect("parse thanks json");
+    assert_eq!(cfg.qq.len(), 1);
+    assert_eq!(cfg.wechat.len(), 1);
+    assert_eq!(cfg.alipay.len(), 1);
+    assert_eq!(
+      resolve_thanks_avatar_url(&cfg.qq[0], true).as_deref(),
+      Some("https://q1.qlogo.cn/g?b=qq&nk=12345678&s=100")
+    );
+    assert_eq!(
+      resolve_thanks_avatar_url(&cfg.wechat[0], false).as_deref(),
+      Some("https://example.com/a.png")
+    );
+    assert_eq!(
+      resolve_thanks_avatar_url(&cfg.alipay[0], false).as_deref(),
+      Some("https://example.com/d.png")
+    );
+    assert_eq!(resolve_thanks_avatar_url(&cfg.binance[0], false), None);
+
+    let fb = fallback_special_thanks();
+    assert_eq!(fb.title, "特别感谢");
+    assert_eq!(fb.source, "fallback");
+
+    let wrapped = serde_json::json!({
+      "ok": true,
+      "version": 2,
+      "thanks": {
+        "title": "特别感谢",
+        "qq": [{ "name": "QQ朋友", "qq": "10001" }],
+        "wechat": [],
+        "alipay": [{ "name": "支付宝朋友", "avatarUrl": "data:image/png;base64,AAA" }],
+        "binance": []
+      }
+    });
+    let parsed_wrapped = parse_remote_thanks_config(wrapped).expect("parse wrapped thanks");
+    assert_eq!(parsed_wrapped.qq.len(), 1);
+    assert_eq!(parsed_wrapped.alipay.len(), 1);
+
+    let flat: serde_json::Value = serde_json::from_str(raw).expect("flat json");
+    let parsed_flat = parse_remote_thanks_config(flat).expect("parse flat thanks");
+    assert_eq!(parsed_flat.wechat.len(), 1);
   }
 }

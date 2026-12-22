@@ -1,5 +1,6 @@
 package com.ldjx.accountmanager
 
+import android.content.Context
 import android.net.Uri
 import app.tauri.plugin.Channel
 import app.tauri.plugin.JSObject
@@ -27,30 +28,91 @@ object AccountSessionCoordinator {
     private val lock = Any()
     private val localViewBump = AtomicLong(1_000_000L)
 
+    private const val OAUTH_PREFS_NAME = "maam_oauth_prefs"
+    private const val OAUTH_PENDING_URL_KEY = "pending_oauth_callback_url"
+    private const val OAUTH_PENDING_TS_KEY = "pending_oauth_callback_ts"
+    private const val OAUTH_TTL_MS = 10 * 60 * 1000L
+
     @Volatile
     private var pluginInitialized: Boolean = false
     private var eventChannel: Channel? = null
     private var pendingOAuthCallbackUrl: String? = null
+    private var lastDeliveredOAuthUrl: String? = null
+    private var lastDeliveredOAuthTs: Long = 0L
     private var latestSwitchSeq: Long = 0L
     private var activeSpec: AndroidAccountSessionSpec? = null
     private var committedSpec: AndroidAccountSessionSpec? = null
     private var activityRef: WeakReference<AccountWebActivity>? = null
 
-    fun setEventChannel(channel: Channel) {
-        val queuedUrl: String?
+    private fun savePendingOAuthPrefs(context: Context, url: String?) {
+        val prefs = context.applicationContext.getSharedPreferences(OAUTH_PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().apply {
+            if (url.isNullOrEmpty()) {
+                remove(OAUTH_PENDING_URL_KEY)
+                remove(OAUTH_PENDING_TS_KEY)
+            } else {
+                putString(OAUTH_PENDING_URL_KEY, url)
+                putLong(OAUTH_PENDING_TS_KEY, System.currentTimeMillis())
+            }
+        }.apply()
+    }
+
+    private fun loadPendingOAuthPrefs(context: Context): String? {
+        val prefs = context.applicationContext.getSharedPreferences(OAUTH_PREFS_NAME, Context.MODE_PRIVATE)
+        val url = prefs.getString(OAUTH_PENDING_URL_KEY, null)?.trim()
+        val ts = prefs.getLong(OAUTH_PENDING_TS_KEY, 0L)
+        if (url.isNullOrEmpty() || (ts > 0L && System.currentTimeMillis() - ts > OAUTH_TTL_MS)) {
+            savePendingOAuthPrefs(context, null)
+            return null
+        }
+        return url
+    }
+
+    fun setEventChannel(context: Context, channel: Channel) {
         synchronized(lock) {
             pluginInitialized = true
             eventChannel = channel
-            queuedUrl = pendingOAuthCallbackUrl
-            pendingOAuthCallbackUrl = null
         }
-        if (!queuedUrl.isNullOrEmpty()) {
-            channel.send(
+        flushPendingOAuthCallback(context)
+    }
+
+    fun flushPendingOAuthCallback(context: Context) {
+        val ch: Channel
+        val queuedUrl: String
+        synchronized(lock) {
+            ch = eventChannel ?: return
+            val memUrl = pendingOAuthCallbackUrl
+            pendingOAuthCallbackUrl = null
+            val candidate = if (!memUrl.isNullOrEmpty()) memUrl else loadPendingOAuthPrefs(context)
+            if (candidate.isNullOrEmpty()) return
+            val now = System.currentTimeMillis()
+            if (candidate == lastDeliveredOAuthUrl && now - lastDeliveredOAuthTs < 5_000L) {
+                savePendingOAuthPrefs(context, null)
+                return
+            }
+            queuedUrl = candidate
+        }
+        val sent = runCatching {
+            ch.send(
                 JSObject().apply {
                     put("kind", "oauthCallback")
                     put("url", queuedUrl)
                 },
             )
+        }.isSuccess
+        if (sent) {
+            synchronized(lock) {
+                lastDeliveredOAuthUrl = queuedUrl
+                lastDeliveredOAuthTs = System.currentTimeMillis()
+            }
+            savePendingOAuthPrefs(context, null)
+        } else {
+            synchronized(lock) {
+                if (pendingOAuthCallbackUrl.isNullOrEmpty()) {
+                    pendingOAuthCallbackUrl = queuedUrl
+                }
+            }
+            savePendingOAuthPrefs(context, queuedUrl)
         }
     }
 
@@ -175,6 +237,10 @@ object AccountSessionCoordinator {
         return host == "accounts.google.com" || host.endsWith(".accounts.google.com")
     }
 
+    private fun safeSend(ch: Channel, obj: JSObject) {
+        runCatching { ch.send(obj) }
+    }
+
     fun emitPageCommitVisible(spec: AndroidAccountSessionSpec, url: String) {
         val ch = synchronized(lock) {
             if (!isCurrent(spec.switchSeq, spec.viewInstanceId)) return
@@ -189,7 +255,7 @@ object AccountSessionCoordinator {
             put("viewInstanceId", spec.viewInstanceId)
             put("url", url)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitIdentityDetected(
@@ -221,7 +287,7 @@ object AccountSessionCoordinator {
             if (quotaPercent != null) put("quotaPercent", quotaPercent)
             if (!quotaDetailJson.isNullOrEmpty()) put("quotaDetailJson", quotaDetailJson)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitSessionFailed(switchSeq: Long, viewInstanceId: Long, reason: String) {
@@ -238,7 +304,7 @@ object AccountSessionCoordinator {
             put("viewInstanceId", viewInstanceId)
             put("reason", reason)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitActivityClosed(switchSeq: Long, viewInstanceId: Long) {
@@ -254,7 +320,7 @@ object AccountSessionCoordinator {
             put("switchSeq", switchSeq)
             put("viewInstanceId", viewInstanceId)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitExternalAuthUnavailable(switchSeq: Long, viewInstanceId: Long, reason: String, url: String? = null) {
@@ -270,24 +336,47 @@ object AccountSessionCoordinator {
             put("reason", reason)
             if (!url.isNullOrEmpty()) put("url", url)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
-    fun emitOAuthCallback(url: String) {
-        if (url.isBlank()) return
+    fun emitOAuthCallback(context: Context, url: String) {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return
         val ch = synchronized(lock) {
+            val now = System.currentTimeMillis()
+            if (trimmed == lastDeliveredOAuthUrl && now - lastDeliveredOAuthTs < 5_000L) {
+                return
+            }
             val existing = eventChannel
             if (existing == null) {
-                pendingOAuthCallbackUrl = url
+                pendingOAuthCallbackUrl = trimmed
+                savePendingOAuthPrefs(context, trimmed)
             }
             existing
         } ?: return
-        ch.send(
-            JSObject().apply {
-                put("kind", "oauthCallback")
-                put("url", url)
-            },
-        )
+        val sent = runCatching {
+            ch.send(
+                JSObject().apply {
+                    put("kind", "oauthCallback")
+                    put("url", trimmed)
+                },
+            )
+        }.isSuccess
+        if (sent) {
+            synchronized(lock) {
+                lastDeliveredOAuthUrl = trimmed
+                lastDeliveredOAuthTs = System.currentTimeMillis()
+                if (pendingOAuthCallbackUrl == trimmed) {
+                    pendingOAuthCallbackUrl = null
+                }
+            }
+            savePendingOAuthPrefs(context, null)
+        } else {
+            synchronized(lock) {
+                pendingOAuthCallbackUrl = trimmed
+            }
+            savePendingOAuthPrefs(context, trimmed)
+        }
     }
 
     private fun emitRecreateRequestedLocked(previousSwitchSeq: Long) {
@@ -296,7 +385,7 @@ object AccountSessionCoordinator {
             put("kind", "recreateRequested")
             put("previousSwitchSeq", previousSwitchSeq)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitUpdateProgress(
@@ -315,7 +404,7 @@ object AccountSessionCoordinator {
             if (percent != null) put("percent", percent)
             put("message", message)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitSessionLoggedOut(spec: AndroidAccountSessionSpec) {
@@ -331,7 +420,7 @@ object AccountSessionCoordinator {
             put("switchSeq", spec.switchSeq)
             put("viewInstanceId", spec.viewInstanceId)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 
     fun emitDesktopActionRequested(
@@ -353,6 +442,6 @@ object AccountSessionCoordinator {
             put("rawJson", rawJson)
             put("approvedByUser", approvedByUser)
         }
-        ch.send(obj)
+        safeSend(ch, obj)
     }
 }
